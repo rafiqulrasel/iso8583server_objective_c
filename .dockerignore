@@ -1,0 +1,12 @@
+.git
+.github
+.DS_Store
+data/*.sqlite3
+data/*.sqlite3-*
+iso8583-server
+test_iso8583
+test_iso8583_decoder
+test_iso8583_encoder
+test_iso8583_roundtrip
+*.o
+*.log

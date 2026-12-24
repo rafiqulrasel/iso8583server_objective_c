@@ -1,0 +1,55 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: iso8583-rabbitmq
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-iso8583_app}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-change_me_strong_password}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_VHOST:-iso8583_vhost}
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MGMT_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+
+  iso8583-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: iso8583-server:latest
+    container_name: iso8583-server
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SERVER_PORT: ${SERVER_PORT:-8080}
+      WORKER_COUNT: ${WORKER_COUNT:-4}
+      REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-15}
+      DEFAULT_MERCHANT_ID: ${DEFAULT_MERCHANT_ID:-DEMO-MERCHANT}
+      SQLITE_DB_PATH: ${SQLITE_DB_PATH:-/app/data/idempotency.sqlite3}
+      RABBITMQ_HOST: ${RABBITMQ_HOST:-rabbitmq}
+      RABBITMQ_PORT: ${RABBITMQ_PORT:-5672}
+      RABBITMQ_VHOST: ${RABBITMQ_VHOST:-iso8583_vhost}
+      RABBITMQ_USER: ${RABBITMQ_USER:-iso8583_app}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-change_me_strong_password}
+      RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-iso8583.transactions}
+    ports:
+      - "${SERVER_PORT:-8080}:${SERVER_PORT:-8080}"
+    volumes:
+      - ./data:/app/data
+
+volumes:
+  rabbitmq_data:
