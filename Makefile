@@ -39,13 +39,13 @@ test_iso8583: src/ISO8583/iso8583_parser.c tests/test_iso8583_parser.c
 	$(CC) $(WARN) src/ISO8583/iso8583_parser.c tests/test_iso8583_parser.c -o test_iso8583
 
 test_iso8583_decoder: src/ISO8583/iso8583_parser.c src/ISO8583/ISO8583Decoder.m tests/test_iso8583_decoder.m
-	$(CC) $(OBJCFLAG) src/ISO8583/iso8583_parser.c src/ISO8583/ISO8583Decoder.m tests/test_iso8583_decoder.m -o test_iso8583_decoder
+	$(CC) $(OBJCFLAG) $(WARN) src/ISO8583/iso8583_parser.c src/ISO8583/ISO8583Decoder.m tests/test_iso8583_decoder.m -o test_iso8583_decoder
 
-test_iso8583_encoder: src/ISO8583/ISO8583Encoder.m tests/test_iso8583_encoder.m
-	$(CC) $(OBJCFLAG) src/ISO8583/ISO8583Encoder.m tests/test_iso8583_encoder.m -o test_iso8583_encoder
+test_iso8583_encoder: src/ISO8583/iso8583_parser.c src/ISO8583/ISO8583Encoder.m tests/test_iso8583_encoder.m
+	$(CC) $(OBJCFLAG) $(WARN) src/ISO8583/iso8583_parser.c src/ISO8583/ISO8583Encoder.m tests/test_iso8583_encoder.m -o test_iso8583_encoder
 
 test_iso8583_roundtrip: src/ISO8583/iso8583_parser.c src/ISO8583/ISO8583Encoder.m src/ISO8583/ISO8583Decoder.m tests/test_iso8583_roundtrip.m
-	$(CC) $(OBJCFLAG) src/ISO8583/iso8583_parser.c src/ISO8583/ISO8583Encoder.m src/ISO8583/ISO8583Decoder.m tests/test_iso8583_roundtrip.m -o test_iso8583_roundtrip
+	$(CC) $(OBJCFLAG) $(WARN) src/ISO8583/iso8583_parser.c src/ISO8583/ISO8583Encoder.m src/ISO8583/ISO8583Decoder.m tests/test_iso8583_roundtrip.m -o test_iso8583_roundtrip
 
 clean:
 	rm -f $(SERVER_BIN) test_iso8583 test_iso8583_decoder test_iso8583_encoder test_iso8583_roundtrip

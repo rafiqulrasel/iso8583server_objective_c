@@ -8,6 +8,8 @@
 #import <rabbitmq-c/amqp.h>
 #import <rabbitmq-c/tcp_socket.h>
 
+#import <ctype.h>
+
 @interface Worker ()
 
 @property (nonatomic, assign) NSInteger workerID;
@@ -127,11 +129,22 @@
         return;
     }
 
-    // 2. Encode JSON payload to ISO 8583 wire format.
+    // 2. Resolve ISO 8583 wire format. The WebSocket endpoint sends
+    //    {"code":"0200..."}; structured {"mti":...,"fields":{...}} payloads
+    //    are still accepted and encoded here.
     ISO8583Encoder *encoder = [[ISO8583Encoder alloc] init];
     NSError *error = nil;
 
-    NSString *rawISO = [encoder encodeMessage:payload error:&error];
+    NSString *rawISO = nil;
+
+    id codePayload = payload[@"code"];
+
+    if ([codePayload isKindOfClass:[NSString class]] &&
+        [(NSString *)codePayload length] > 0) {
+        rawISO = (NSString *)codePayload;
+    } else {
+        rawISO = [encoder encodeMessage:payload error:&error];
+    }
 
     if (rawISO == nil || error != nil) {
 
@@ -184,12 +197,35 @@
 
     BOOL isPOS = [transactionType isEqualToString:@"POS"];
 
+    // Echo every parsed data element (DE2..DE128) into the 0210 response,
+    // then apply the response-specific fields below.
     NSMutableDictionary<NSString *, NSString *> *responseFields =
         [NSMutableDictionary dictionary];
 
-    for (NSString *key in @[@"2", @"3", @"4", @"11", @"18", @"22", @"25", @"41", @"42", @"43", @"49", @"102"]) {
-        if (parsed[key].length > 0) {
-            responseFields[key] = parsed[key];
+    for (NSString *key in parsed) {
+
+        if (![key isKindOfClass:[NSString class]] || key.length == 0) {
+            continue;
+        }
+
+        // Skip metadata keys and the bitmap itself (bitmaps are regenerated).
+        if (!isdigit((unsigned char)key.UTF8String[0])) {
+            continue;
+        }
+
+        int fieldNumber = key.intValue;
+        if (fieldNumber < 2 || fieldNumber > 128) {
+            continue;
+        }
+
+        // Never echo the PIN block back in a response.
+        if (fieldNumber == 52) {
+            continue;
+        }
+
+        NSString *value = parsed[key];
+        if ([value isKindOfClass:[NSString class]] && value.length > 0) {
+            responseFields[key] = value;
         }
     }
 
@@ -208,6 +244,7 @@
             responseFields[@"41"] = @"POS00001";
         }
         // POS purchase responses omit ATM balance field (DE54).
+        [responseFields removeObjectForKey:@"54"];
         NSLog(@"[Worker %ld] Handling POS transaction %@ (TID=%@, STAN=%@, DE4=%@)",
               (long)self.workerID,
               requestID,
@@ -224,8 +261,14 @@
         responseFields[@"54"] = @"1002050C000004850000";
     }
 
+    // 0100 authorisation requests receive 0110; 0200 financial requests 0210.
+    NSString *requestMTI = parsed[@"mti"] ?: @"0200";
+    NSString *responseMTI = [requestMTI isEqualToString:@"0100"]
+        ? @"0110"
+        : @"0210";
+
     NSDictionary *responsePayload = @{
-        @"mti": @"0210",
+        @"mti": responseMTI,
         @"fields": responseFields
     };
 

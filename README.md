@@ -1,15 +1,16 @@
-# Objective-C ISO 8583 API Server
+# Objective-C ISO 8583 WebSocket Server
 
-An Objective-C HTTP API server that parses ISO 8583 financial messages using a C parser (primary and secondary bitmaps), enforces idempotency with SQLite, queues work in RabbitMQ, processes messages asynchronously with a 4-worker pool, and enforces a strict 15-second timeout.
+An Objective-C server that accepts ISO 8583 financial messages over a single **WebSocket** transaction endpoint. Messages are parsed and encoded with a C library covering all **DE1–DE128** data elements (primary and secondary bitmaps), validated, deduplicated with SQLite idempotency, queued in RabbitMQ, and processed asynchronously by a 4-worker pool with a strict deadline.
 
 ## Architecture
 
-- **HTTP Server**: Embedded Mongoose server on port `8080` ([src/Server/HTTPServer.m](src/Server/HTTPServer.m))
-- **ISO 8583 Parser**: C parser supporting primary/secondary bitmaps and `DE2`, `DE3`, `DE4`, `DE11`, `DE37`, `DE38`, `DE39`, `DE41`, `DE49`, `DE54`, `DE102` ([src/ISO8583/iso8583_parser.c](src/ISO8583/iso8583_parser.c))
+- **WebSocket Server**: Embedded Mongoose server on port `8080` exposing `ws://<host>:8080/ws/transaction` ([src/Server/HTTPServer.m](src/Server/HTTPServer.m)). Only `GET /health` and `GET /` remain as plain HTTP for probes.
+- **ISO 8583 Parser / Encoder**: C implementation with a full DE1–DE128 specification table (fixed, LL and LLL lengths; numeric, alpha and binary formats; primary and secondary bitmaps) ([src/ISO8583/iso8583_parser.c](src/ISO8583/iso8583_parser.c), [src/ISO8583/iso8583_parser.h](src/ISO8583/iso8583_parser.h))
+- **Objective-C Codec**: `ISO8583Decoder` / `ISO8583Encoder` wrappers exposing field dictionaries keyed by decimal DE number ([src/ISO8583/ISO8583Decoder.m](src/ISO8583/ISO8583Decoder.m), [src/ISO8583/ISO8583Encoder.m](src/ISO8583/ISO8583Encoder.m))
 - **Idempotency Store**: SQLite (`data/idempotency.sqlite3`) via [src/Idempotency/IdempotencyManager.m](src/Idempotency/IdempotencyManager.m)
 - **Message Queue**: RabbitMQ (`iso8583.transactions`) using `rabbitmq-c` with publisher confirms ([src/RabbitMQ/RabbitMQClient.m](src/RabbitMQ/RabbitMQClient.m))
 - **Worker Pool**: 4 concurrent worker threads with `prefetch = 1` and manual ACK ([src/Workers/WorkerPool.m](src/Workers/WorkerPool.m), [src/Workers/Worker.m](src/Workers/Worker.m))
-- **Deadline Enforcement**: Strict 15-second timeout via [src/Utilities/DeadlineManager.m](src/Utilities/DeadlineManager.m)
+- **Deadline Enforcement**: Processing deadline (default 15 seconds) via [src/Utilities/DeadlineManager.m](src/Utilities/DeadlineManager.m)
 
 ## Prerequisites
 
@@ -90,81 +91,121 @@ RABBITMQ_PASSWORD='CHANGE_ME_STRONG_PASSWORD' \
 ./iso8583-server
 ```
 
-The server listens on `http://0.0.0.0:8080`. Press `Ctrl+C` (`SIGINT`/`SIGTERM`) for graceful shutdown.
+The server listens on `http://0.0.0.0:8080` and serves the WebSocket endpoint at `ws://localhost:8080/ws/transaction`. Press `Ctrl+C` (`SIGINT`/`SIGTERM`) for graceful shutdown.
 
 ### Environment Variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
+| `SERVER_PORT` | `8080` | Port for the WebSocket endpoint and `/health` |
 | `RABBITMQ_HOST` | `127.0.0.1` | RabbitMQ broker hostname |
 | `RABBITMQ_PORT` | `5672` | RabbitMQ AMQP port |
 | `RABBITMQ_VHOST` | `iso8583_vhost` | RabbitMQ virtual host |
 | `RABBITMQ_USER` | `iso8583_app` | RabbitMQ username |
 | `RABBITMQ_PASSWORD` | *(required)* | RabbitMQ password |
+| `RABBITMQ_QUEUE` | `iso8583.transactions` | Queue name |
+| `SQLITE_DB_PATH` | `data/idempotency.sqlite3` | SQLite idempotency database path |
+| `REQUEST_TIMEOUT_SECONDS` | `15` | Processing deadline in seconds |
+| `DEFAULT_MERCHANT_ID` | `DEMO-MERCHANT` | Merchant scope for standard/ATM transactions |
+| `DEFAULT_POS_MERCHANT_ID` | `POS-MERCHANT` | Merchant scope for POS transactions |
+| `WORKER_COUNT` | `4` | Number of worker threads |
 
-## Sending Requests
+## WebSocket Transaction Endpoint
 
-### 1. Health Check
+Connect to:
+
+```
+ws://localhost:8080/ws/transaction
+```
+
+(`/ws` is accepted as an alias.)
+
+### Request / Response Format
+
+Client sends a JSON text frame containing the raw ISO 8583 message:
+
+```json
+{"code": "0200..."}
+```
+
+The server validates the message, waits for a worker to finish processing, and replies on the same socket:
+
+```json
+{"code": "0210..."}
+```
+
+On validation errors or failures the reply is still `{"code": "..."}` with an error text:
+
+```json
+{"code": "ERROR: <reason>"}
+```
+
+If processing exceeds the deadline the reply is:
+
+```json
+{"code": "TIMEOUT"}
+```
+
+Supported request MTIs: `0200` (financial request → `0210`) and `0100` (authorisation request → `0110`).
+
+Optional fields in the request frame:
+
+| Field | Description |
+| :--- | :--- |
+| `transactionType` | `"POS"` for POS flows; anything else is treated as standard/ATM |
+| `merchantId` | Merchant scope (defaults to `DEFAULT_POS_MERCHANT_ID` for POS, `DEFAULT_MERCHANT_ID` otherwise) |
+| `idempotencyKey` | Client-supplied deduplication key (max 128 chars). When omitted, a deterministic key is derived from a hash of `code` |
+
+A socket may have multiple transactions in flight at once; each request receives its own reply frame.
+
+### Idempotency
+
+- Replaying the same `idempotencyKey` (or the same `code` when no key is supplied) returns the stored result without reprocessing.
+- Reusing the same key with a different `code` returns `{"code":"ERROR: Idempotency key conflict"}`.
+- Records move through `PROCESSING` → `COMPLETED` / `FAILED` / `TIMEOUT` / `QUEUE_PUBLISH_FAILED`.
+
+### POS vs Standard/ATM Responses
+
+Response fields from the request are echoed into the response, then response-specific fields are applied:
+
+| Field | POS (`transactionType: "POS"`) | Standard / ATM |
+| :--- | :--- | :--- |
+| `DE37` (RRN) | `000004` + request `DE11` | `000003` + request `DE11` |
+| `DE38` (Auth ID) | `P01250` | `A01250` |
+| `DE39` (Response code) | `00` | `00` |
+| `DE41` (Terminal ID) | Echoed or default `POS00001` | Echoed |
+| `DE54` (Additional amounts) | Omitted | `1002050C000004850000` |
+
+`DE52` (PIN block) is never echoed back in a response.
+
+### Health Check and Service Info
 
 ```bash
 curl -s http://localhost:8080/health
+curl -s http://localhost:8080/
 ```
 
-### 2. Raw ISO 8583 Mode (`0200` → `0210`)
+### Example WebSocket Client (Node.js)
 
-Send a raw ISO 8583 message inside `{"code":"..."}`. The server processes it through RabbitMQ and the 4-worker pool and waits up to 15 seconds to return `{"code":"0210..."}` (`Idempotency-Key` header is optional in this mode):
+Node 22+ ships a built-in `WebSocket`:
 
 ```bash
-curl -s -X POST http://localhost:8080/api/v1/transactions \
-  -H 'Content-Type: application/json' \
-  -d '{"code":"0200F0200000008080000000000004000000164111111111111111010000000000050000000002ATM0000105012100200300400"}'
+node -e '
+const ws = new WebSocket("ws://localhost:8080/ws/transaction");
+ws.onopen = () => ws.send(JSON.stringify({
+  code: "0200F0200000008080000000000004000000164111111111111111010000000000050000000002ATM0000105012100200300400"
+}));
+ws.onmessage = (e) => { console.log(e.data); ws.close(); };
+'
 ```
 
-Response:
+Send a POS transaction by adding metadata:
 
 ```json
-{"code":"0210F02000000E8084000000000004000000164111111111111111010000000000050000000002000003000002A0125000ATM000010500201002050C00000485000012100200300400"}
+{"code": "0200...", "transactionType": "POS", "idempotencyKey": "pos-0001"}
 ```
 
-If processing exceeds 15 seconds, the server cancels the request and returns HTTP `504` with `{"code":"TIMEOUT"}`.
-
-### 3. Structured JSON Mode (Async `202 Accepted`)
-
-```bash
-curl -i -X POST http://localhost:8080/api/v1/transactions \
-  -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: txn-0001' \
-  -d '{"mti":"0200","fields":{"3":"000000","4":"000000050000","11":"777001"}}'
-```
-
-Replay the same `Idempotency-Key` and payload to retrieve the cached result (`200 OK`). Reusing a key with a different payload returns `409 Conflict`.
-
-### 4. POS Transaction Endpoint (`POST /api/v1/pos/transaction`)
-
-POS transactions use a separate endpoint and are handled differently from ATM/standard transactions:
-
-- **Merchant scope**: uses `DEFAULT_POS_MERCHANT_ID` (default `POS-MERCHANT`) instead of `DEFAULT_MERCHANT_ID` (`DEMO-MERCHANT`).
-- **Envelope metadata**: sets `"transactionType": "POS"` and `"channel": "POS"`.
-- **ISO 8583 `0210` response differences**:
-  - `DE37` (RRN): prefix `000004` + `DE11` (vs ATM `000003` + `DE11`)
-  - `DE38` (Auth ID): `P01250` (vs ATM `A01250`)
-  - `DE41` (Terminal ID): echoes request value or defaults to `POS00001`
-  - **Omits `DE54`** (ATM additional/balance amounts)
-
-```bash
-# Raw ISO 8583 mode (returns {"code":"0210..."})
-curl -s -X POST http://localhost:8080/api/v1/pos/transaction \
-  -H 'Content-Type: application/json' \
-  -d '{"code":"0200F0200000008080000000000004000000164111111111111111000000000000050000000002POS0000105012100200300400"}'
-
-# Structured JSON mode (202 Accepted)
-curl -i -X POST http://localhost:8080/api/v1/pos/transaction \
-  -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: pos-0001' \
-  -d '{"mti":"0200","fields":{"3":"000000","4":"000000050000","11":"777001","41":"POS00001"}}'
-```
-
-### 5. Inspect Idempotency Records
+### Inspect Idempotency Records
 
 ```bash
 sqlite3 data/idempotency.sqlite3 \
@@ -191,6 +232,7 @@ The repository includes a multi-stage [Dockerfile](Dockerfile) (Ubuntu 24.04 + G
    docker compose ps
    curl -s http://localhost:8080/health
    ```
+   - WebSocket endpoint: `ws://localhost:8080/ws/transaction`
    - API Server: `http://localhost:8080`
    - RabbitMQ Management UI: `http://localhost:15672`
 
@@ -216,4 +258,3 @@ The workflow [.github/workflows/deploy-windows.yml](.github/workflows/deploy-win
 3. In **Settings → Secrets and variables → Actions**, add the repository secret:
    - `RABBITMQ_PASSWORD`: strong password for RabbitMQ.
 4. Push to `main` (or trigger **Actions → Build and Deploy on Windows (Port 8080) → Run workflow**). The service will build and go live at `http://localhost:8080`.
-

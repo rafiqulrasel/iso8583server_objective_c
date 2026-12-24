@@ -4,6 +4,7 @@
 #import "../../vendor/mongoose/mongoose.h"
 #import "../ISO8583/ISO8583Decoder.h"
 #import "../Idempotency/IdempotencyManager.h"
+#import "../Utilities/DeadlineManager.h"
 
 #import <ctype.h>
 #import <signal.h>
@@ -11,16 +12,43 @@
 #import <string.h>
 #import <unistd.h>
 
+/*
+ * The server exposes a single transaction endpoint over WebSocket:
+ *
+ *   ws://<host>:<port>/ws/transaction
+ *
+ * Client sends:   {"code":"0200..."}   (optional: "idempotencyKey", "merchantId", "transactionType")
+ * Client receives: {"code":"0210..."}  (or {"code":"ERROR: <reason>"} on failure)
+ *
+ * Only GET /health and GET / remain as plain HTTP (for probes).
+ */
+
+@interface PendingTransaction : NSObject
+
+@property (nonatomic, assign) unsigned long connectionID;
+@property (nonatomic, copy) NSString *merchantID;
+@property (nonatomic, copy) NSString *idempotencyKey;
+@property (nonatomic, strong) NSDate *expiresAt;
+
+@end
+
+@implementation PendingTransaction
+@end
+
 @interface HTTPServer ()
 
 @property (nonatomic, assign) BOOL running;
 @property (nonatomic, assign) struct mg_mgr *manager;
+@property (nonatomic, assign) struct mg_timer *pendingTimer;
 
 @property (nonatomic, strong)
     IdempotencyManager *idempotencyManager;
 
 @property (nonatomic, strong)
     RabbitMQClient *rabbitMQClient;
+
+@property (nonatomic, strong)
+    NSMutableDictionary<NSNumber *, NSMutableArray<PendingTransaction *> *> *pendingTransactions;
 
 @end
 
@@ -42,6 +70,7 @@ static volatile sig_atomic_t serverShouldStop = 0;
     if (self) {
         _rabbitMQClient = rabbitMQ;
         _idempotencyManager = idempotencyManager;
+        _pendingTransactions = [NSMutableDictionary dictionary];
     }
 
     return self;
@@ -56,100 +85,33 @@ static void handleSignal(int signalNumber) {
     serverShouldStop = 1;
 }
 
-// MARK: - JSON String Reader
+// MARK: - JSON Helpers
 
-static BOOL getJSONString(
-    struct mg_str json,
-    const char *path,
-    struct mg_str *result
-) {
+/*
+ * Reads a JSON string at path and returns it as a Foundation string.
+ * Uses Mongoose's unescaping reader, so escaped characters are decoded.
+ */
+static NSString *jsonString(struct mg_str json, const char *path) {
 
-    int tokenLength = 0;
+    char *value = mg_json_get_str(json, path);
 
-    int tokenOffset = mg_json_get(
-        json,
-        path,
-        &tokenLength
-    );
-
-    if (tokenOffset < 0 || tokenLength <= 0) {
-        return NO;
+    if (value == NULL) {
+        return nil;
     }
 
-    if ((size_t)tokenOffset + (size_t)tokenLength > json.len) {
-        return NO;
-    }
+    NSString *result = [NSString stringWithUTF8String:value];
 
-    const char *token = json.buf + tokenOffset;
+    mg_free(value);
 
-    size_t length = (size_t)tokenLength;
-
-    if (length < 2 ||
-        token[0] != '"' ||
-        token[length - 1] != '"') {
-
-        return NO;
-    }
-
-    for (size_t i = 1; i < length - 1; i++) {
-
-        if (token[i] == '\\') {
-            return NO;
-        }
-    }
-
-    result->buf = (char *)(token + 1);
-    result->len = length - 2;
-
-    return YES;
+    return result;
 }
 
-// MARK: - Numeric Validation
+// MARK: - Response Helpers
 
-static BOOL isNumericString(struct mg_str value) {
+static NSString *codeJSONString(NSString *code) {
 
-    if (value.buf == NULL || value.len == 0) {
-        return NO;
-    }
+    NSDictionary *wrapped = @{@"code": code.length > 0 ? code : @"ERROR"};
 
-    for (size_t i = 0; i < value.len; i++) {
-
-        if (!isdigit((unsigned char)value.buf[i])) {
-            return NO;
-        }
-    }
-
-    return YES;
-}
-
-// MARK: - Code Response Helper
-
-static NSString *codeJSONFromStoredResponse(
-    NSString *status,
-    NSString *responseJSON
-) {
-    NSString *value = status.length > 0 ? status : @"PROCESSING";
-
-    if (responseJSON.length > 0) {
-        NSData *data = [responseJSON dataUsingEncoding:NSUTF8StringEncoding];
-        if (data != nil) {
-            NSDictionary *dict =
-                [NSJSONSerialization JSONObjectWithData:data
-                                                options:0
-                                                  error:nil];
-            if ([dict isKindOfClass:[NSDictionary class]]) {
-                if ([dict[@"code"] isKindOfClass:[NSString class]]) {
-                    value = dict[@"code"];
-                } else if ([dict[@"iso8583Message"] isKindOfClass:[NSString class]]) {
-                    value = dict[@"iso8583Message"];
-                } else if ([dict[@"message"] isKindOfClass:[NSString class]]) {
-                    value = dict[@"message"];
-                }
-            }
-        }
-    }
-
-    NSDictionary *wrapped = @{@"code": value};
     NSData *jsonData =
         [NSJSONSerialization dataWithJSONObject:wrapped options:0 error:nil];
 
@@ -162,18 +124,462 @@ static NSString *codeJSONFromStoredResponse(
            ?: @"{\"code\":\"ERROR\"}";
 }
 
+/*
+ * Extracts {"code":"0210..."} from the worker's stored response JSON.
+ */
+static NSString *codeFromStoredResponse(NSString *responseJSON) {
+
+    if (responseJSON.length == 0) {
+        return @"ERROR: Transaction produced no response";
+    }
+
+    NSData *data = [responseJSON dataUsingEncoding:NSUTF8StringEncoding];
+
+    if (data != nil) {
+        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data
+                                                             options:0
+                                                               error:nil];
+        if ([dict isKindOfClass:[NSDictionary class]]) {
+            for (NSString *key in @[@"code", @"iso8583Message", @"message"]) {
+                if ([dict[key] isKindOfClass:[NSString class]] &&
+                    [dict[key] length] > 0) {
+                    return dict[key];
+                }
+            }
+        }
+    }
+
+    return @"ERROR: Transaction response is malformed";
+}
+
+/*
+ * Maps a finished idempotency record to the {"code":...} body sent to the
+ * WebSocket client. Shared by the live wait path and the replay path so a
+ * replayed transaction returns the same body as the original response.
+ */
+static BOOL isTerminalStatus(NSString *status) {
+
+    return [status isEqualToString:@"COMPLETED"] ||
+           [status isEqualToString:@"FAILED"] ||
+           [status isEqualToString:@"TIMEOUT"] ||
+           [status isEqualToString:@"QUEUE_PUBLISH_FAILED"];
+}
+
+static NSString *storedErrorMessage(NSString *responseJSON) {
+
+    if (responseJSON.length == 0) {
+        return nil;
+    }
+
+    NSData *data = [responseJSON dataUsingEncoding:NSUTF8StringEncoding];
+
+    if (data == nil) {
+        return nil;
+    }
+
+    NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data
+                                                         options:0
+                                                           error:nil];
+
+    if ([dict isKindOfClass:[NSDictionary class]] &&
+        [dict[@"message"] isKindOfClass:[NSString class]] &&
+        [dict[@"message"] length] > 0) {
+        return dict[@"message"];
+    }
+
+    return nil;
+}
+
+static NSString *responseBodyForStatus(NSString *status, NSString *responseJSON) {
+
+    if ([status isEqualToString:@"COMPLETED"]) {
+        return codeFromStoredResponse(responseJSON);
+    }
+
+    if ([status isEqualToString:@"TIMEOUT"]) {
+        return @"TIMEOUT";
+    }
+
+    if ([status isEqualToString:@"QUEUE_PUBLISH_FAILED"]) {
+        return @"ERROR: Unable to queue transaction";
+    }
+
+    // FAILED: surface the stored failure message when present.
+    NSString *message = storedErrorMessage(responseJSON)
+        ?: codeFromStoredResponse(responseJSON);
+
+    if ([message hasPrefix:@"ERROR:"]) {
+        return message;
+    }
+
+    return [NSString stringWithFormat:@"ERROR: %@", message];
+}
+
+// MARK: - Pending Transaction Lookup
+
+static struct mg_connection *connectionWithID(
+    struct mg_mgr *manager,
+    unsigned long connectionID
+) {
+
+    if (manager == NULL) {
+        return NULL;
+    }
+
+    for (struct mg_connection *c = manager->conns; c != NULL; c = c->next) {
+        if (c->id == connectionID) {
+            return c;
+        }
+    }
+
+    return NULL;
+}
+
+// MARK: - Deterministic Idempotency Key
+
+/*
+ * FNV-1a hash so a replayed raw message maps to the same idempotency key
+ * even when the client does not supply one.
+ */
+static NSString *derivedIdempotencyKey(NSString *code) {
+
+    uint64_t hash = 1469598103934665603ULL;
+
+    NSData *utf8 = [code dataUsingEncoding:NSUTF8StringEncoding];
+    const uint8_t *bytes = (const uint8_t *) utf8.bytes;
+    size_t length = utf8.length;
+
+    for (size_t i = 0; i < length; i++) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ULL;
+    }
+
+    return [NSString stringWithFormat:@"ws-%016llX", (unsigned long long) hash];
+}
+
+// MARK: - Pending Response Timer
+
+static void pendingTimerCallback(void *argument) {
+
+    HTTPServer *server = (__bridge HTTPServer *) argument;
+
+    [server flushPendingTransactions];
+}
+
+- (void)flushPendingTransactions {
+
+    if (self.pendingTransactions.count == 0 || self.manager == NULL) {
+        return;
+    }
+
+    NSMutableArray<NSNumber *> *finishedConnections = [NSMutableArray array];
+
+    for (NSNumber *connectionID in self.pendingTransactions) {
+
+        NSMutableArray<PendingTransaction *> *pendingList =
+            self.pendingTransactions[connectionID];
+
+        struct mg_connection *connection =
+            connectionWithID(self.manager, connectionID.unsignedLongValue);
+
+        if (connection == NULL || !connection->is_websocket) {
+            [finishedConnections addObject:connectionID];
+            continue;
+        }
+
+        NSMutableArray<PendingTransaction *> *finishedPending =
+            [NSMutableArray array];
+
+        for (PendingTransaction *pending in pendingList) {
+
+            NSString *status = nil;
+            NSString *storedResponse = nil;
+
+            BOOL found = [self.idempotencyManager
+                          fetchRecordWithMerchantID:pending.merchantID
+                                     idempotencyKey:pending.idempotencyKey
+                                             status:&status
+                                       responseJSON:&storedResponse];
+
+            if (found && isTerminalStatus(status)) {
+
+                NSString *body = responseBodyForStatus(status, storedResponse);
+
+                mg_ws_printf(connection,
+                             WEBSOCKET_OP_TEXT,
+                             "%s",
+                             codeJSONString(body).UTF8String);
+
+                [finishedPending addObject:pending];
+                continue;
+            }
+
+            if ([pending.expiresAt timeIntervalSinceNow] <= 0.0) {
+
+                [self.idempotencyManager updateStatus:@"TIMEOUT"
+                                        responseJSON:nil
+                                          merchantID:pending.merchantID
+                                      idempotencyKey:pending.idempotencyKey];
+
+                mg_ws_printf(connection,
+                             WEBSOCKET_OP_TEXT,
+                             "%s",
+                             codeJSONString(@"TIMEOUT").UTF8String);
+
+                [finishedPending addObject:pending];
+            }
+        }
+
+        if (finishedPending.count > 0) {
+            [pendingList removeObjectsInArray:finishedPending];
+        }
+
+        if (pendingList.count == 0) {
+            [finishedConnections addObject:connectionID];
+        }
+    }
+
+    [self.pendingTransactions removeObjectsForKeys:finishedConnections];
+}
+
+// MARK: - WebSocket Transaction Handling
+
+- (void)handleWebSocketMessage:(struct mg_ws_message *)message
+                    connection:(struct mg_connection *)connection {
+
+    struct mg_str body = message->data;
+
+    NSString *code = jsonString(body, "$.code");
+
+    if (code.length == 0) {
+        mg_ws_printf(connection, WEBSOCKET_OP_TEXT, "%s",
+                     codeJSONString(@"ERROR: Expected {\"code\":\"<ISO 8583 message>\"}").UTF8String);
+        return;
+    }
+
+    // 1. Validate the ISO 8583 message before it enters the queue.
+    ISO8583Decoder *decoder = [[ISO8583Decoder alloc] init];
+    NSError *decodeError = nil;
+
+    NSDictionary<NSString *, NSString *> *parsed =
+        [decoder decodeMessage:code error:&decodeError];
+
+    if (parsed == nil) {
+        NSString *reason = decodeError.localizedDescription
+            ?: @"Invalid ISO 8583 message";
+
+        NSString *codeBody = [NSString stringWithFormat:@"ERROR: %@", reason];
+
+        mg_ws_printf(connection, WEBSOCKET_OP_TEXT, "%s",
+                     codeJSONString(codeBody).UTF8String);
+        return;
+    }
+
+    NSString *mti = parsed[@"mti"] ?: @"";
+
+    if (!([mti isEqualToString:@"0200"] || [mti isEqualToString:@"0100"])) {
+        mg_ws_printf(connection,
+                     WEBSOCKET_OP_TEXT,
+                     "%s",
+                     codeJSONString(@"ERROR: Unsupported MTI. Expected 0200 or 0100").UTF8String);
+        return;
+    }
+
+    if (![self.rabbitMQClient isConnected]) {
+        mg_ws_printf(connection, WEBSOCKET_OP_TEXT, "%s",
+                     codeJSONString(@"ERROR: Queue unavailable").UTF8String);
+        return;
+    }
+
+    NSDictionary<NSString *, NSString *> *env =
+        [[NSProcessInfo processInfo] environment];
+
+    // 2. Resolve transaction metadata from the client payload or environment.
+    NSString *requestedType = jsonString(body, "$.transactionType");
+    BOOL isPOS = [requestedType.uppercaseString isEqualToString:@"POS"];
+
+    NSString *merchantID = jsonString(body, "$.merchantId");
+
+    if (merchantID.length == 0) {
+        merchantID = isPOS
+            ? (env[@"DEFAULT_POS_MERCHANT_ID"].length > 0
+                ? env[@"DEFAULT_POS_MERCHANT_ID"]
+                : @"POS-MERCHANT")
+            : (env[@"DEFAULT_MERCHANT_ID"].length > 0
+                ? env[@"DEFAULT_MERCHANT_ID"]
+                : @"DEMO-MERCHANT");
+    }
+
+    NSString *idempotencyKey = jsonString(body, "$.idempotencyKey");
+
+    if (idempotencyKey.length == 0 || idempotencyKey.length > 128) {
+        idempotencyKey = derivedIdempotencyKey(code);
+    }
+
+    NSString *transactionType = isPOS ? @"POS" : @"STANDARD";
+    NSString *channel = isPOS ? @"POS" : @"ATM";
+
+    // 3. Claim the idempotency key. The stored payload is the raw code so
+    //    identical replays are recognised, different bodies conflict.
+    NSString *oldStatus = nil;
+    NSString *oldResponse = nil;
+
+    IdempotencyResult claim = [self.idempotencyManager
+                               claimRequestWithMerchantID:merchantID
+                               idempotencyKey:idempotencyKey
+                               payloadJSON:code
+                               oldStatus:&oldStatus
+                               oldResponse:&oldResponse];
+
+    switch (claim) {
+
+        case IdempotencyResultConflict:
+            mg_ws_printf(connection, WEBSOCKET_OP_TEXT, "%s",
+                         codeJSONString(@"ERROR: Idempotency key conflict").UTF8String);
+            return;
+
+        case IdempotencyResultError:
+            mg_ws_printf(connection, WEBSOCKET_OP_TEXT, "%s",
+                         codeJSONString(@"ERROR: Idempotency store unavailable").UTF8String);
+            return;
+
+        case IdempotencyResultExisting: {
+
+            if (isTerminalStatus(oldStatus)) {
+                NSString *body = responseBodyForStatus(oldStatus, oldResponse);
+                mg_ws_printf(connection, WEBSOCKET_OP_TEXT, "%s",
+                             codeJSONString(body).UTF8String);
+                return;
+            }
+
+            // Still processing: track it and wait for the worker.
+            [self trackConnection:connection
+                       merchantID:merchantID
+                   idempotencyKey:idempotencyKey
+                 timeoutSeconds:[DeadlineManager defaultTimeoutSeconds]];
+
+            return;
+        }
+
+        case IdempotencyResultNew:
+        default:
+            break;
+    }
+
+    // 4. Publish the transaction envelope to RabbitMQ.
+    NSTimeInterval timeoutSeconds = [DeadlineManager defaultTimeoutSeconds];
+
+    NSDate *acceptedAt = [NSDate date];
+    NSDate *expiresAt = [acceptedAt dateByAddingTimeInterval:timeoutSeconds];
+
+    NSString *requestID = NSUUID.UUID.UUIDString;
+
+    NSString *accepted = [DeadlineManager iso8601StringFromDate:acceptedAt];
+    NSString *expires = [DeadlineManager iso8601StringFromDate:expiresAt];
+
+    NSDictionary *envelope = @{
+        @"requestId": requestID,
+        @"transactionType": transactionType,
+        @"channel": channel,
+        @"merchantId": merchantID,
+        @"idempotencyKey": idempotencyKey,
+        @"acceptedAt": accepted,
+        @"expiresAt": expires,
+        @"timeoutSeconds": @(timeoutSeconds),
+        @"payload": @{@"code": code}
+    };
+
+    NSError *jsonError = nil;
+
+    NSData *envelopeData =
+        [NSJSONSerialization dataWithJSONObject:envelope
+                                        options:0
+                                          error:&jsonError];
+
+    NSString *envelopeJSON = envelopeData != nil
+        ? [[NSString alloc] initWithData:envelopeData
+                                 encoding:NSUTF8StringEncoding]
+        : nil;
+
+    if (envelopeJSON.length == 0 || jsonError != nil) {
+
+        [self.idempotencyManager updateStatus:@"QUEUE_PUBLISH_FAILED"
+                                responseJSON:nil
+                                  merchantID:merchantID
+                              idempotencyKey:idempotencyKey];
+
+        mg_ws_printf(connection, WEBSOCKET_OP_TEXT, "%s",
+                     codeJSONString(@"ERROR: Message serialization failed").UTF8String);
+        return;
+    }
+
+    // Store PROCESSING before publishing so replays see a live record.
+    NSString *processingJSON = codeJSONString(@"PROCESSING");
+
+    [self.idempotencyManager updateStatus:@"PROCESSING"
+                            responseJSON:processingJSON
+                              merchantID:merchantID
+                          idempotencyKey:idempotencyKey];
+
+    if (![self.rabbitMQClient publishMessage:envelopeJSON]) {
+
+        [self.idempotencyManager updateStatus:@"QUEUE_PUBLISH_FAILED"
+                                responseJSON:nil
+                                  merchantID:merchantID
+                              idempotencyKey:idempotencyKey];
+
+        mg_ws_printf(connection, WEBSOCKET_OP_TEXT, "%s",
+                     codeJSONString(@"ERROR: Unable to queue transaction").UTF8String);
+        return;
+    }
+
+    NSLog(@"[WS] Queued %@ request %@ (MTI=%@, STAN=%@)",
+          transactionType,
+          requestID,
+          mti,
+          parsed[@"11"] ?: @"");
+
+    [self trackConnection:connection
+               merchantID:merchantID
+           idempotencyKey:idempotencyKey
+         timeoutSeconds:timeoutSeconds];
+}
+
+- (void)trackConnection:(struct mg_connection *)connection
+             merchantID:(NSString *)merchantID
+         idempotencyKey:(NSString *)idempotencyKey
+       timeoutSeconds:(NSTimeInterval)timeoutSeconds {
+
+    PendingTransaction *pending = [[PendingTransaction alloc] init];
+
+    pending.connectionID = connection->id;
+    pending.merchantID = merchantID;
+    pending.idempotencyKey = idempotencyKey;
+    pending.expiresAt = [NSDate dateWithTimeIntervalSinceNow:timeoutSeconds];
+
+    // A socket may have several transactions in flight; keep them all.
+    NSNumber *key = @(connection->id);
+    NSMutableArray<PendingTransaction *> *pendingList = self.pendingTransactions[key];
+
+    if (pendingList == nil) {
+        pendingList = [NSMutableArray array];
+        self.pendingTransactions[key] = pendingList;
+    }
+
+    [pendingList addObject:pending];
+}
+
 // MARK: - CORS Headers
 
 #define CORS_HEADERS \
     "Access-Control-Allow-Origin: *\r\n" \
-    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" \
-    "Access-Control-Allow-Headers: Content-Type, Idempotency-Key, Authorization\r\n" \
+    "Access-Control-Allow-Methods: GET, OPTIONS\r\n" \
+    "Access-Control-Allow-Headers: Content-Type\r\n" \
     "Access-Control-Max-Age: 86400\r\n"
 
 #define JSON_HEADERS "Content-Type: application/json\r\n" CORS_HEADERS
-#define TEXT_HEADERS "Content-Type: text/plain\r\n" CORS_HEADERS
 
-// MARK: - HTTP Event Handler
+// MARK: - Event Handler
 
 static void eventHandler(
     struct mg_connection *connection,
@@ -181,736 +587,112 @@ static void eventHandler(
     void *eventData
 ) {
 
-    if (event != MG_EV_HTTP_MSG) {
-        return;
-    }
-
-    struct mg_http_message *message =
-        (struct mg_http_message *)eventData;
-
     HTTPServer *server =
         (__bridge HTTPServer *)connection->fn_data;
 
-    // Handle CORS preflight requests
-    if (mg_strcmp(message->method, mg_str("OPTIONS")) == 0) {
-        mg_http_reply(
-            connection,
-            204,
-            CORS_HEADERS,
-            ""
-        );
-        return;
-    }
+    switch (event) {
 
-    // GET /health
+        case MG_EV_HTTP_MSG: {
 
-    if (mg_match(message->uri, mg_str("/health"), NULL)) {
+            struct mg_http_message *message =
+                (struct mg_http_message *)eventData;
 
-        if (mg_strcmp(message->method, mg_str("GET")) != 0) {
+            // CORS preflight
 
-            mg_http_reply(
-                connection,
-                405,
-                JSON_HEADERS,
-                "{\"error\":\"Method Not Allowed\"}\n"
-            );
-
-            return;
-        }
-
-        mg_http_reply(
-            connection,
-            200,
-            JSON_HEADERS,
-            "{"
-            "\"status\":\"healthy\","
-            "\"service\":\"iso8583-api\""
-            "}\n"
-        );
-
-        return;
-    }
-
-    // GET /
-
-    if (mg_match(message->uri, mg_str("/"), NULL)) {
-
-        if (mg_strcmp(message->method, mg_str("GET")) != 0) {
-
-            mg_http_reply(
-                connection,
-                405,
-                JSON_HEADERS,
-                "{\"error\":\"Method Not Allowed\"}\n"
-            );
-
-            return;
-        }
-
-        mg_http_reply(
-            connection,
-            200,
-            JSON_HEADERS,
-            "{"
-            "\"service\":\"Objective-C ISO 8583 API\","
-            "\"version\":\"1.0.0\""
-            "}\n"
-        );
-
-        return;
-    }
-
-    // POST /api/v1/transaction  (ATM / Standard)
-    // POST /api/v1/pos/transaction (POS Terminal)
-
-    BOOL isPOSRequest = mg_match(
-        message->uri,
-        mg_str("/api/v1/pos/transaction"),
-        NULL
-    );
-
-    BOOL isStandardRequest = mg_match(
-        message->uri,
-        mg_str("/api/v1/transaction"),
-        NULL
-    );
-
-    if (isPOSRequest || isStandardRequest) {
-
-        if (mg_strcmp(message->method, mg_str("POST")) != 0) {
-
-            mg_http_reply(
-                connection,
-                405,
-                JSON_HEADERS,
-                "{\"error\":\"Method Not Allowed\"}\n"
-            );
-
-            return;
-        }
-
-        // Check dependencies
-
-        if (server == nil ||
-            server.idempotencyManager == nil ||
-            server.rabbitMQClient == nil ||
-            ![server.rabbitMQClient isConnected]) {
-
-            mg_http_reply(
-                connection,
-                503,
-                JSON_HEADERS,
-                "{\"error\":\"Server dependency unavailable\"}\n"
-            );
-
-            return;
-        }
-
-        // Support either {"code":"<raw ISO 8583>"} (plain text reply)
-        // or structured JSON {"mti":"0200","fields":{"3":...,"4":...,"11":...}}.
-
-        struct mg_str codeStr;
-        BOOL isCodeMode = getJSONString(
-            message->body,
-            "$.code",
-            &codeStr
-        );
-
-        NSDictionary *decodedCodePayload = nil;
-        NSString *rawISOCode = nil;
-
-        if (isCodeMode) {
-
-            rawISOCode =
-                [[NSString alloc] initWithBytes:codeStr.buf
-                                         length:codeStr.len
-                                       encoding:NSUTF8StringEncoding];
-
-            if (rawISOCode.length == 0) {
-                mg_http_reply(
-                    connection,
-                    400,
-                    TEXT_HEADERS,
-                    "ERROR: Empty ISO 8583 code\n"
-                );
+            if (mg_strcmp(message->method, mg_str("OPTIONS")) == 0) {
+                mg_http_reply(connection, 204, CORS_HEADERS, "");
                 return;
             }
 
-            ISO8583Decoder *decoder = [[ISO8583Decoder alloc] init];
-            NSError *decodeError = nil;
-            NSDictionary<NSString *, NSString *> *parsed =
-                [decoder decodeMessage:rawISOCode error:&decodeError];
+            // WebSocket transaction endpoint
 
-            if (parsed == nil || decodeError != nil) {
-                NSString *errMsg =
-                    decodeError.localizedDescription ?: @"Invalid ISO 8583 code";
-                mg_http_reply(
-                    connection,
-                    400,
-                    TEXT_HEADERS,
-                    "ERROR: %s\n",
-                    errMsg.UTF8String
-                );
-                return;
-            }
+            BOOL isWebSocketPath =
+                mg_match(message->uri, mg_str("/ws/transaction"), NULL) ||
+                mg_match(message->uri, mg_str("/ws"), NULL);
 
-            NSMutableDictionary<NSString *, NSString *> *forwardFields =
-                [NSMutableDictionary dictionary];
+            if (isWebSocketPath) {
 
-            for (NSString *key in @[@"2", @"3", @"4", @"11", @"18", @"22", @"25", @"37", @"38", @"39", @"41", @"42", @"43", @"49", @"54", @"102"]) {
-                if (parsed[key].length > 0) {
-                    forwardFields[key] = parsed[key];
-                }
-            }
-
-            decodedCodePayload = @{
-                @"mti": parsed[@"mti"] ?: @"",
-                @"fields": forwardFields
-            };
-
-        } else {
-
-            // Read ISO fields
-
-            struct mg_str mti;
-            struct mg_str processingCode;
-            struct mg_str amount;
-            struct mg_str stan;
-
-            BOOL validMTI = getJSONString(
-                message->body,
-                "$.mti",
-                &mti
-            );
-
-            BOOL validProcessingCode = getJSONString(
-                message->body,
-                "$.fields.3",
-                &processingCode
-            );
-
-            BOOL validAmount = getJSONString(
-                message->body,
-                "$.fields.4",
-                &amount
-            );
-
-            BOOL validSTAN = getJSONString(
-                message->body,
-                "$.fields.11",
-                &stan
-            );
-
-            if (!validMTI ||
-                !validProcessingCode ||
-                !validAmount ||
-                !validSTAN) {
-
-                mg_http_reply(
-                    connection,
-                    400,
-                    JSON_HEADERS,
-                    "{"
-                    "\"status\":\"error\","
-                    "\"message\":\"Required ISO 8583 fields are missing or invalid\""
-                    "}\n"
-                );
-
-                return;
-            }
-
-            // Validate MTI
-
-            if (mti.len != 4 ||
-                memcmp(mti.buf, "0200", 4) != 0) {
-
-                mg_http_reply(
-                    connection,
-                    400,
-                    JSON_HEADERS,
-                    "{\"error\":\"Invalid MTI. Expected 0200\"}\n"
-                );
-
-                return;
-            }
-
-            // Validate Processing Code
-
-            if (processingCode.len != 6 ||
-                !isNumericString(processingCode)) {
-
-                mg_http_reply(
-                    connection,
-                    400,
-                    JSON_HEADERS,
-                    "{\"error\":\"Processing Code must contain 6 digits\"}\n"
-                );
-
-                return;
-            }
-
-            // Validate Amount
-
-            if (amount.len != 12 ||
-                !isNumericString(amount)) {
-
-                mg_http_reply(
-                    connection,
-                    400,
-                    JSON_HEADERS,
-                    "{\"error\":\"Amount must contain 12 digits\"}\n"
-                );
-
-                return;
-            }
-
-            // Validate STAN
-
-            if (stan.len != 6 ||
-                !isNumericString(stan)) {
-
-                mg_http_reply(
-                    connection,
-                    400,
-                    JSON_HEADERS,
-                    "{\"error\":\"STAN must contain 6 digits\"}\n"
-                );
-
-                return;
-            }
-        }
-
-        // Read Idempotency-Key (auto-generate for {"code":"..."} if omitted)
-
-        struct mg_str *keyHeader =
-            mg_http_get_header(message, "Idempotency-Key");
-
-        NSString *idempotencyKey = nil;
-
-        if (keyHeader != NULL && keyHeader->len > 0 && keyHeader->len <= 128) {
-            idempotencyKey =
-                [[NSString alloc] initWithBytes:keyHeader->buf
-                                         length:keyHeader->len
-                                       encoding:NSUTF8StringEncoding];
-        } else if (isCodeMode) {
-            idempotencyKey = [[NSUUID UUID] UUIDString];
-        } else {
-            mg_http_reply(
-                connection,
-                400,
-                JSON_HEADERS,
-                "{\"error\":\"Valid Idempotency-Key header is required\"}\n"
-            );
-
-            return;
-        }
-
-        NSString *payloadJSON =
-            [[NSString alloc] initWithBytes:message->body.buf
-                                     length:message->body.len
-                                   encoding:NSUTF8StringEncoding];
-
-        if (idempotencyKey == nil ||
-            payloadJSON == nil ||
-            idempotencyKey.length == 0) {
-
-            mg_http_reply(
-                connection,
-                400,
-                JSON_HEADERS,
-                "{\"error\":\"Invalid UTF-8 request\"}\n"
-            );
-
-            return;
-        }
-
-        // Production: use authenticated merchant identity
-
-        NSDictionary<NSString *, NSString *> *procEnv =
-            [[NSProcessInfo processInfo] environment];
-
-        NSString *merchantID = nil;
-        if (isPOSRequest) {
-            merchantID = procEnv[@"DEFAULT_POS_MERCHANT_ID"];
-            if (merchantID.length == 0) {
-                merchantID = @"POS-MERCHANT";
-            }
-        } else {
-            merchantID = procEnv[@"DEFAULT_MERCHANT_ID"];
-            if (merchantID.length == 0) {
-                merchantID = @"DEMO-MERCHANT";
-            }
-        }
-
-        NSString *transactionType = isPOSRequest ? @"POS" : @"STANDARD";
-        NSString *channel = isPOSRequest ? @"POS" : @"ATM";
-
-        // Claim Idempotency Key
-
-        NSString *oldStatus = nil;
-        NSString *oldResponse = nil;
-
-        IdempotencyResult result =
-            [server.idempotencyManager
-                claimRequestWithMerchantID:merchantID
-                idempotencyKey:idempotencyKey
-                payloadJSON:payloadJSON
-                oldStatus:&oldStatus
-                oldResponse:&oldResponse];
-
-        // Handle Idempotency
-
-        switch (result) {
-
-            case IdempotencyResultNew: {
-
-                // Use decoded {"code":"..."} payload or parse JSON body
-
-                NSError *jsonError = nil;
-                id transactionPayload = decodedCodePayload;
-
-                if (transactionPayload == nil) {
-                    NSData *payloadData =
-                        [payloadJSON dataUsingEncoding:NSUTF8StringEncoding];
-
-                    transactionPayload =
-                        [NSJSONSerialization
-                            JSONObjectWithData:payloadData
-                            options:0
-                            error:&jsonError];
-                }
-
-                if (jsonError != nil || transactionPayload == nil) {
-
-                    [server.idempotencyManager
-                        updateStatus:@"QUEUE_PUBLISH_FAILED"
-                        responseJSON:nil
-                        merchantID:merchantID
-                        idempotencyKey:idempotencyKey];
-
-                    mg_http_reply(
-                        connection,
-                        400,
-                        JSON_HEADERS,
-                        "{\"error\":\"Invalid transaction JSON\"}\n"
-                    );
-
+                if (!server.running) {
+                    mg_http_reply(connection, 503, JSON_HEADERS,
+                                  "{\"error\":\"Server unavailable\"}\n");
                     return;
                 }
 
-                // Generate request ID
+                mg_ws_upgrade(connection, message, NULL);
+                return;
+            }
 
-                NSString *requestID = NSUUID.UUID.UUIDString;
+            // GET /health
 
-                // Configurable deadline (default 15 seconds)
+            if (mg_match(message->uri, mg_str("/health"), NULL)) {
 
-                NSString *timeoutEnv =
-                    [[NSProcessInfo processInfo] environment][@"REQUEST_TIMEOUT_SECONDS"];
-                NSTimeInterval timeoutSeconds = timeoutEnv.doubleValue > 0.0
-                    ? timeoutEnv.doubleValue
-                    : 15.0;
-
-                NSDate *acceptedAt = [NSDate date];
-
-                NSDate *expiresAt =
-                    [acceptedAt dateByAddingTimeInterval:timeoutSeconds];
-
-                NSISO8601DateFormatter *formatter =
-                    [[NSISO8601DateFormatter alloc] init];
-
-                // Create message envelope
-
-                NSDictionary *envelope = @{
-                    @"requestId": requestID,
-                    @"transactionType": transactionType,
-                    @"channel": channel,
-                    @"merchantId": merchantID,
-                    @"idempotencyKey": idempotencyKey,
-                    @"acceptedAt": [formatter stringFromDate:acceptedAt],
-                    @"expiresAt": [formatter stringFromDate:expiresAt],
-                    @"timeoutSeconds": @(timeoutSeconds),
-                    @"payload": transactionPayload
-                };
-
-                NSData *messageData =
-                    [NSJSONSerialization
-                        dataWithJSONObject:envelope
-                        options:0
-                        error:&jsonError];
-
-                if (messageData == nil || jsonError != nil) {
-
-                    [server.idempotencyManager
-                        updateStatus:@"QUEUE_PUBLISH_FAILED"
-                        responseJSON:nil
-                        merchantID:merchantID
-                        idempotencyKey:idempotencyKey];
-
-                    mg_http_reply(
-                        connection,
-                        500,
-                        JSON_HEADERS,
-                        "{\"error\":\"Message serialization failed\"}\n"
-                    );
-
+                if (mg_strcmp(message->method, mg_str("GET")) != 0) {
+                    mg_http_reply(connection, 405, JSON_HEADERS,
+                                  "{\"error\":\"Method Not Allowed\"}\n");
                     return;
                 }
 
-                NSString *rabbitMessage =
-                    [[NSString alloc] initWithData:messageData
-                                          encoding:NSUTF8StringEncoding];
+                mg_http_reply(connection, 200, JSON_HEADERS,
+                              "{"
+                              "\"status\":\"healthy\","
+                              "\"service\":\"iso8583-api\","
+                              "\"transport\":\"websocket\","
+                              "\"endpoint\":\"/ws/transaction\""
+                              "}\n");
+                return;
+            }
 
-                // Publish to RabbitMQ
+            // GET /
 
-                BOOL published =
-                    [server.rabbitMQClient publishMessage:rabbitMessage];
+            if (mg_match(message->uri, mg_str("/"), NULL)) {
 
-                if (!published) {
-
-                    [server.idempotencyManager
-                        updateStatus:@"QUEUE_PUBLISH_FAILED"
-                        responseJSON:nil
-                        merchantID:merchantID
-                        idempotencyKey:idempotencyKey];
-
-                    mg_http_reply(
-                        connection,
-                        503,
-                        JSON_HEADERS,
-                        "{"
-                        "\"status\":\"QUEUE_PUBLISH_FAILED\","
-                        "\"message\":\"Unable to publish transaction\""
-                        "}\n"
-                    );
-
+                if (mg_strcmp(message->method, mg_str("GET")) != 0) {
+                    mg_http_reply(connection, 405, JSON_HEADERS,
+                                  "{\"error\":\"Method Not Allowed\"}\n");
                     return;
                 }
 
-                // Prepare response
-
-                NSDictionary *response = @{
-                    @"requestId": requestID,
-                    @"transactionType": transactionType,
-                    @"channel": channel,
-                    @"status": @"PROCESSING",
-                    @"message": isPOSRequest
-                        ? @"POS transaction accepted"
-                        : @"Transaction accepted"
-                };
-
-                NSData *responseData =
-                    [NSJSONSerialization
-                        dataWithJSONObject:response
-                        options:0
-                        error:nil];
-
-                NSString *responseJSON =
-                    [[NSString alloc] initWithData:responseData
-                                          encoding:NSUTF8StringEncoding];
-
-                [server.idempotencyManager
-                    updateStatus:@"PROCESSING"
-                    responseJSON:responseJSON
-                    merchantID:merchantID
-                    idempotencyKey:idempotencyKey];
-
-                if (isCodeMode) {
-                    // Wait up to 15 seconds for the worker pool to process and return {"code":"0210..."}
-                    NSString *finalStatus = @"PROCESSING";
-                    NSString *finalResponse = nil;
-
-                    while ([expiresAt timeIntervalSinceNow] > 0.0) {
-                        NSString *curStatus = nil;
-                        NSString *curResponse = nil;
-                        [server.idempotencyManager
-                            claimRequestWithMerchantID:merchantID
-                            idempotencyKey:idempotencyKey
-                            payloadJSON:payloadJSON
-                            oldStatus:&curStatus
-                            oldResponse:&curResponse];
-
-                        if ([curStatus isEqualToString:@"COMPLETED"] ||
-                            [curStatus isEqualToString:@"FAILED"] ||
-                            [curStatus isEqualToString:@"TIMEOUT"]) {
-                            finalStatus = curStatus;
-                            finalResponse = curResponse;
-                            break;
-                        }
-
-                        usleep(50000); // 50ms poll interval
-                    }
-
-                    if ([finalStatus isEqualToString:@"COMPLETED"]) {
-                        NSString *body =
-                            codeJSONFromStoredResponse(finalStatus, finalResponse);
-                        mg_http_reply(
-                            connection,
-                            200,
-                            JSON_HEADERS,
-                            "%s\n",
-                            body.UTF8String
-                        );
-                    } else if ([finalStatus isEqualToString:@"FAILED"]) {
-                        NSString *body =
-                            codeJSONFromStoredResponse(finalStatus, finalResponse);
-                        mg_http_reply(
-                            connection,
-                            500,
-                            JSON_HEADERS,
-                            "%s\n",
-                            body.UTF8String
-                        );
-                    } else {
-                        mg_http_reply(
-                            connection,
-                            504,
-                            JSON_HEADERS,
-                            "{\"code\":\"TIMEOUT\"}\n"
-                        );
-                    }
-                } else {
-                    mg_http_reply(
-                        connection,
-                        202,
-                        JSON_HEADERS,
-                        "%.*s\n",
-                        (int)responseData.length,
-                        (const char *)responseData.bytes
-                    );
-                }
-
+                mg_http_reply(connection, 200, JSON_HEADERS,
+                              "{"
+                              "\"service\":\"Objective-C ISO 8583 API\","
+                              "\"version\":\"2.0.0\","
+                              "\"transport\":\"websocket\","
+                              "\"endpoint\":\"/ws/transaction\","
+                              "\"request\":\"{\\\"code\\\":\\\"<ISO 8583 message>\\\"}\","
+                              "\"response\":\"{\\\"code\\\":\\\"<ISO 8583 message>\\\"}\""
+                              "}\n");
                 return;
             }
 
-            case IdempotencyResultExisting: {
-
-                if ([oldStatus isEqualToString:@"QUEUE_PUBLISH_FAILED"]) {
-
-                    if (isCodeMode) {
-                        mg_http_reply(
-                            connection,
-                            503,
-                            TEXT_HEADERS,
-                            "ERROR:QUEUE_PUBLISH_FAILED\n"
-                        );
-                    } else {
-                        mg_http_reply(
-                            connection,
-                            503,
-                            JSON_HEADERS,
-                            "{\"error\":\"Previous queue publish failed\"}\n"
-                        );
-                    }
-
-                    return;
-                }
-
-                if (oldResponse != nil &&
-                    oldResponse.length > 0) {
-
-                    if (isCodeMode) {
-                        NSString *body =
-                            codeJSONFromStoredResponse(oldStatus, oldResponse);
-                        mg_http_reply(
-                            connection,
-                            200,
-                            JSON_HEADERS,
-                            "%s\n",
-                            body.UTF8String
-                        );
-                    } else {
-                        mg_http_reply(
-                            connection,
-                            200,
-                            JSON_HEADERS,
-                            "%.*s\n",
-                            (int)oldResponse.length,
-                            oldResponse.UTF8String
-                        );
-                    }
-
-                } else {
-
-                    const char *status =
-                        oldStatus.UTF8String != NULL
-                        ? oldStatus.UTF8String
-                        : "PROCESSING";
-
-                    if (isCodeMode) {
-                        mg_http_reply(
-                            connection,
-                            202,
-                            TEXT_HEADERS,
-                            "%s\n",
-                            status
-                        );
-                    } else {
-                        mg_http_reply(
-                            connection,
-                            202,
-                            JSON_HEADERS,
-                            "{"
-                            "\"status\":\"%s\","
-                            "\"message\":\"Transaction already exists\""
-                            "}\n",
-                            status
-                        );
-                    }
-                }
-
-                return;
-            }
-
-            case IdempotencyResultConflict: {
-
-                if (isCodeMode) {
-                    mg_http_reply(
-                        connection,
-                        409,
-                        TEXT_HEADERS,
-                        "ERROR:CONFLICT:Same Idempotency-Key used with different payload\n"
-                    );
-                } else {
-                    mg_http_reply(
-                        connection,
-                        409,
-                        JSON_HEADERS,
-                        "{"
-                        "\"error\":\"Idempotency key conflict\","
-                        "\"message\":\"Same key used with different payload\""
-                        "}\n"
-                    );
-                }
-
-                return;
-            }
-
-            case IdempotencyResultError:
-            default: {
-
-                mg_http_reply(
-                    connection,
-                    500,
-                    JSON_HEADERS,
-                    "{\"error\":\"Idempotency processing failed\"}\n"
-                );
-
-                return;
-            }
+            mg_http_reply(connection, 404, JSON_HEADERS,
+                          "{\"status\":\"error\",\"message\":\"Not Found\"}\n");
+            return;
         }
+
+        case MG_EV_WS_MSG: {
+
+            struct mg_ws_message *message =
+                (struct mg_ws_message *)eventData;
+
+            if (server != nil) {
+                [server handleWebSocketMessage:message
+                                    connection:connection];
+            }
+            return;
+        }
+
+        case MG_EV_CLOSE: {
+
+            if (server != nil) {
+                [server.pendingTransactions
+                    removeObjectForKey:@(connection->id)];
+            }
+            return;
+        }
+
+        default:
+            return;
     }
-
-    // 404 Not Found
-
-    mg_http_reply(
-        connection,
-        404,
-        JSON_HEADERS,
-        "{"
-        "\"status\":\"error\","
-        "\"message\":\"Not Found\""
-        "}\n"
-    );
 }
 
 // MARK: - Start Server
@@ -998,17 +780,24 @@ static void eventHandler(
     self.manager = manager;
     self.running = YES;
 
+    // Poll pending WebSocket transactions every 50 ms. The timer runs while
+    // the server is alive and returns immediately when nothing is pending.
+    self.pendingTimer = mg_timer_add(manager,
+                                     50,
+                                     MG_TIMER_REPEAT,
+                                     pendingTimerCallback,
+                                     (__bridge void *)self);
+
     serverShouldStop = 0;
 
     signal(SIGINT, handleSignal);
     signal(SIGTERM, handleSignal);
 
     NSLog(@"====================================");
-    NSLog(@" Objective-C ISO 8583 API Server");
+    NSLog(@" Objective-C ISO 8583 Server");
     NSLog(@" Listening on port %ld", (long)serverPort);
-    NSLog(@" Health: http://localhost:%ld/health", (long)serverPort);
-    NSLog(@" Transactions:     POST /api/v1/transaction");
-    NSLog(@" POS Transactions: POST /api/v1/pos/transaction");
+    NSLog(@" WebSocket: ws://localhost:%ld/ws/transaction", (long)serverPort);
+    NSLog(@" Health:    http://localhost:%ld/health", (long)serverPort);
     NSLog(@" Idempotency: SQLite");
     NSLog(@" Queue: %@", queueName);
     NSLog(@"====================================");
@@ -1032,13 +821,16 @@ static void eventHandler(
         struct mg_mgr *manager = self.manager;
 
         self.manager = NULL;
+        self.pendingTimer = NULL;
         self.running = NO;
+
+        [self.pendingTransactions removeAllObjects];
 
         mg_mgr_free(manager);
 
         free(manager);
 
-        NSLog(@"HTTP Server stopped");
+        NSLog(@"WebSocket Server stopped");
     }
 }
 

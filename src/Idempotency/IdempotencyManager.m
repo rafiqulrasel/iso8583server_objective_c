@@ -329,6 +329,72 @@
     }
 }
 
+// MARK: - Fetch Record
+
+- (BOOL)fetchRecordWithMerchantID:(NSString *)merchantID
+                   idempotencyKey:(NSString *)idempotencyKey
+                           status:(NSString **)status
+                     responseJSON:(NSString **)responseJSON {
+
+    @synchronized (self) {
+
+        if (_database == NULL ||
+            merchantID.length == 0 ||
+            idempotencyKey.length == 0) {
+            return NO;
+        }
+
+        const char *sql =
+            "SELECT status, response_json FROM idempotency_records "
+            "WHERE merchant_id = ? AND idempotency_key = ?;";
+
+        sqlite3_stmt *statement = NULL;
+
+        int result = sqlite3_prepare_v2(
+            _database,
+            sql,
+            -1,
+            &statement,
+            NULL
+        );
+
+        if (result != SQLITE_OK) {
+            return NO;
+        }
+
+        sqlite3_bind_text(statement, 1,
+                          merchantID.UTF8String, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(statement, 2,
+                          idempotencyKey.UTF8String, -1, SQLITE_TRANSIENT);
+
+        result = sqlite3_step(statement);
+
+        if (result != SQLITE_ROW) {
+            sqlite3_finalize(statement);
+            return NO;
+        }
+
+        const unsigned char *storedStatus = sqlite3_column_text(statement, 0);
+        const unsigned char *storedResponse = sqlite3_column_text(statement, 1);
+
+        if (status != NULL) {
+            *status = storedStatus
+                ? [NSString stringWithUTF8String:(const char *)storedStatus]
+                : @"";
+        }
+
+        if (responseJSON != NULL) {
+            *responseJSON = storedResponse
+                ? [NSString stringWithUTF8String:(const char *)storedResponse]
+                : nil;
+        }
+
+        sqlite3_finalize(statement);
+
+        return YES;
+    }
+}
+
 // MARK: - Deallocation
 
 - (void)dealloc {

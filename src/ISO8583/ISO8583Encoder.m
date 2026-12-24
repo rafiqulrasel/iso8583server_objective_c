@@ -1,21 +1,8 @@
 #import "ISO8583Encoder.h"
+#import "iso8583_parser.h"
 
 static NSString * const EncoderErrorDomain =
     @"com.iso8583.encoder";
-
-static void setBitmapBit(unsigned char bitmap[8], int bit1Based) {
-    int zeroBased = bit1Based - 1;
-    int byteIndex = zeroBased / 8;
-    int bitIndex = zeroBased % 8;
-    bitmap[byteIndex] |= (unsigned char)(0x80 >> bitIndex);
-}
-
-static NSString *bitmapBytesToHex(const unsigned char bitmap[8]) {
-    return [NSString stringWithFormat:
-            @"%02X%02X%02X%02X%02X%02X%02X%02X",
-            bitmap[0], bitmap[1], bitmap[2], bitmap[3],
-            bitmap[4], bitmap[5], bitmap[6], bitmap[7]];
-}
 
 @implementation ISO8583Encoder
 
@@ -51,83 +38,37 @@ static NSString *bitmapBytesToHex(const unsigned char bitmap[8]) {
         return nil;
     }
 
-    NSArray<NSNumber *> *orderedFields = @[
-        @2, @3, @4, @11, @18, @22, @25, @37, @38, @39, @41, @42, @43, @49, @54, @102
-    ];
-    NSSet<NSString *> *supportedKeys = [NSSet setWithArray:@[
-        @"2", @"3", @"4", @"11", @"18", @"22", @"25", @"37", @"38", @"39", @"41", @"42", @"43", @"49", @"54", @"102"
-    ]];
-    NSArray<NSString *> *mandatoryKeys = @[@"3", @"4", @"11"];
+    NSUInteger count = dataFields.count;
 
-    NSDictionary<NSString *, NSNumber *> *fixedLengths = @{
-        @"3": @6,
-        @"4": @12,
-        @"11": @6,
-        @"18": @4,
-        @"22": @3,
-        @"25": @2,
-        @"37": @12,
-        @"38": @6,
-        @"39": @2,
-        @"41": @8,
-        @"42": @15,
-        @"43": @40,
-        @"49": @3
-    };
-    NSDictionary<NSString *, NSNumber *> *varPrefixes = @{
-        @"2": @2,
-        @"54": @3,
-        @"102": @2
-    };
-    NSSet<NSString *> *numericOnlyKeys = [NSSet setWithArray:@[
-        @"2", @"3", @"4", @"11", @"18", @"22", @"25", @"49"
-    ]];
+    if (count > ISO8583_MAX_FIELDS) {
+        if (error) {
+            *error = [NSError errorWithDomain:EncoderErrorDomain
+                                         code:ISO8583_ERR_TOO_MANY_FIELDS
+                                     userInfo:@{
+                NSLocalizedDescriptionKey: @"Too many data elements"
+            }];
+        }
+        return nil;
+    }
 
-    NSCharacterSet *nonDigits =
-        [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+    NSMutableArray<NSString *> *keys =
+        [NSMutableArray arrayWithCapacity:count];
+    NSMutableData *valuesData = [NSMutableData data];
 
     for (NSString *key in dataFields) {
-        if (![supportedKeys containsObject:key]) {
+
+        if (![key isKindOfClass:[NSString class]]) {
             if (error) {
                 *error = [NSError errorWithDomain:EncoderErrorDomain
-                                             code:1002
+                                             code:ISO8583_ERR_UNSUPPORTED_FIELD
                                          userInfo:@{
-                    NSLocalizedDescriptionKey:
-                        [NSString stringWithFormat:@"Unsupported field: %@", key]
+                    NSLocalizedDescriptionKey: @"Field key must be a string"
                 }];
             }
             return nil;
         }
-    }
 
-    for (NSString *key in mandatoryKeys) {
-        if (![dataFields[key] isKindOfClass:[NSString class]]) {
-            if (error) {
-                *error = [NSError errorWithDomain:EncoderErrorDomain
-                                             code:1003
-                                         userInfo:@{
-                    NSLocalizedDescriptionKey:
-                        [NSString stringWithFormat:@"Missing field: %@", key]
-                }];
-            }
-            return nil;
-        }
-    }
-
-    unsigned char primaryBitmap[8] = {0};
-    unsigned char secondaryBitmap[8] = {0};
-    BOOL hasSecondary = NO;
-
-    NSMutableString *body = [NSMutableString string];
-
-    for (NSNumber *fieldNumObj in orderedFields) {
-        int fieldNum = fieldNumObj.intValue;
-        NSString *key = fieldNumObj.stringValue;
         NSString *value = dataFields[key];
-
-        if (value == nil) {
-            continue;
-        }
 
         if (![value isKindOfClass:[NSString class]]) {
             if (error) {
@@ -135,68 +76,126 @@ static NSString *bitmapBytesToHex(const unsigned char bitmap[8]) {
                                              code:1004
                                          userInfo:@{
                     NSLocalizedDescriptionKey:
-                        [NSString stringWithFormat:@"Invalid value type for field %@", key]
+                        [NSString stringWithFormat:
+                         @"Invalid value type for field %@", key]
                 }];
             }
             return nil;
         }
 
-        if ([numericOnlyKeys containsObject:key] &&
-            [value rangeOfCharacterFromSet:nonDigits].location != NSNotFound) {
+        NSData *ascii = [value dataUsingEncoding:NSASCIIStringEncoding];
+        if (ascii == nil) {
             if (error) {
                 *error = [NSError errorWithDomain:EncoderErrorDomain
-                                             code:1005
+                                             code:ISO8583_ERR_INVALID_FIELD
                                          userInfo:@{
                     NSLocalizedDescriptionKey:
-                        [NSString stringWithFormat:@"Non-numeric value in field %@", key]
+                        [NSString stringWithFormat:
+                         @"Field %@ contains non-ASCII characters", key]
                 }];
             }
             return nil;
         }
 
-        if (fixedLengths[key] != nil) {
-            NSUInteger expectedLength = fixedLengths[key].unsignedIntegerValue;
-            if (value.length != expectedLength) {
-                if (error) {
-                    *error = [NSError errorWithDomain:EncoderErrorDomain
-                                                 code:1004
-                                             userInfo:@{
-                        NSLocalizedDescriptionKey:
-                            [NSString stringWithFormat:@"Invalid length for field %@", key]
-                    }];
-                }
-                return nil;
-            }
-            [body appendString:value];
-        } else if (varPrefixes[key] != nil) {
-            NSUInteger prefixDigits = varPrefixes[key].unsignedIntegerValue;
-            if (prefixDigits == 2) {
-                [body appendFormat:@"%02lu%@", (unsigned long)value.length, value];
-            } else {
-                [body appendFormat:@"%03lu%@", (unsigned long)value.length, value];
-            }
+        [keys addObject:key];
+        [valuesData appendData:ascii];
+    }
+
+    /* Build the C encode field array referencing slices of valuesData. */
+    ISO8583EncodeField encodeFields[ISO8583_MAX_FIELDS];
+    NSUInteger fieldIndex = 0;
+    NSUInteger valueOffset = 0;
+    const char *valueBytes = (const char *)valuesData.bytes;
+
+    for (NSUInteger i = 0; i < keys.count; i++) {
+
+        NSString *key = keys[i];
+        NSString *value = dataFields[key];
+        NSData *ascii = [value dataUsingEncoding:NSASCIIStringEncoding];
+
+        if (ascii == nil) {
+            ascii = [NSData data];
         }
 
-        if (fieldNum <= 64) {
-            setBitmapBit(primaryBitmap, fieldNum);
-        } else {
-            hasSecondary = YES;
-            setBitmapBit(secondaryBitmap, fieldNum - 64);
+        int fieldNumber = key.intValue;
+        BOOL validKey =
+            key.length > 0 &&
+            fieldNumber >= 2 &&
+            fieldNumber <= ISO8583_MAX_BITMAP_FIELDS &&
+            [key isEqualToString:[NSString stringWithFormat:@"%d", fieldNumber]];
+
+        if (!validKey) {
+            if (error) {
+                *error = [NSError errorWithDomain:EncoderErrorDomain
+                                             code:ISO8583_ERR_UNSUPPORTED_FIELD
+                                         userInfo:@{
+                    NSLocalizedDescriptionKey:
+                        [NSString stringWithFormat:
+                         @"Unsupported field: %@", key]
+                }];
+            }
+            return nil;
         }
+
+        encodeFields[fieldIndex].field_number = fieldNumber;
+        encodeFields[fieldIndex].value = valueBytes + valueOffset;
+        encodeFields[fieldIndex].length = ascii.length;
+        fieldIndex++;
+        valueOffset += ascii.length;
     }
 
-    if (hasSecondary) {
-        setBitmapBit(primaryBitmap, 1);
+    size_t outputSize = 4 + 16 + 16 + valuesData.length +
+        (count * 3) + 1;
+
+    char *output = malloc(outputSize);
+
+    if (output == NULL) {
+        if (error) {
+            *error = [NSError errorWithDomain:EncoderErrorDomain
+                                         code:ISO8583_ERR_BUFFER_TOO_SMALL
+                                     userInfo:@{
+                NSLocalizedDescriptionKey: @"Out of memory"
+            }];
+        }
+        return nil;
     }
 
-    NSMutableString *message = [NSMutableString stringWithString:mti];
-    [message appendString:bitmapBytesToHex(primaryBitmap)];
-    if (hasSecondary) {
-        [message appendString:bitmapBytesToHex(secondaryBitmap)];
-    }
-    [message appendString:body];
+    size_t outputLength = 0;
 
-    return [message copy];
+    int status = iso8583_encode(
+        mti.UTF8String,
+        encodeFields,
+        fieldIndex,
+        output,
+        outputSize,
+        &outputLength
+    );
+
+    if (status != ISO8583_OK) {
+        free(output);
+
+        if (error) {
+            *error = [NSError errorWithDomain:EncoderErrorDomain
+                                         code:status
+                                     userInfo:@{
+                NSLocalizedDescriptionKey:
+                    [NSString stringWithFormat:
+                     @"ISO 8583 encoding failed (%d): %s",
+                     status,
+                     iso8583_error_string(status)]
+            }];
+        }
+        return nil;
+    }
+
+    NSString *result = [[NSString alloc]
+        initWithBytes:output
+               length:outputLength
+             encoding:NSASCIIStringEncoding];
+
+    free(output);
+
+    return result;
 }
 
 @end

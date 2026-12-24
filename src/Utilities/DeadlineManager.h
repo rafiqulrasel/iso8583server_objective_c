@@ -6,6 +6,8 @@ static const NSTimeInterval kISO8583DefaultTimeoutSeconds = 15.0;
 
 @interface DeadlineManager : NSObject
 
++ (NSTimeInterval)defaultTimeoutSeconds;
+
 + (NSDate *)deadlineFromNow;
 
 + (NSString *)iso8601StringFromDate:(NSDate *)date;

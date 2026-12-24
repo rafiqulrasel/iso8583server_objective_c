@@ -25,6 +25,19 @@ static NSString * const ISO8583DecoderErrorDomain =
 
     NSData *data = [message dataUsingEncoding:NSUTF8StringEncoding];
 
+    if (data == nil) {
+
+        if (error) {
+            *error = [NSError errorWithDomain:ISO8583DecoderErrorDomain
+                                         code:ISO8583_ERR_INVALID_ARGUMENT
+                                     userInfo:@{
+                NSLocalizedDescriptionKey: @"ISO 8583 message is not valid UTF-8"
+            }];
+        }
+
+        return nil;
+    }
+
     ISO8583Message parsedMessage;
 
     int status = iso8583_parse(
@@ -33,7 +46,7 @@ static NSString * const ISO8583DecoderErrorDomain =
         &parsedMessage
     );
 
-    if (status != 0) {
+    if (status != ISO8583_OK) {
 
         if (error) {
             *error = [NSError errorWithDomain:ISO8583DecoderErrorDomain
@@ -41,41 +54,43 @@ static NSString * const ISO8583DecoderErrorDomain =
                                      userInfo:@{
                 NSLocalizedDescriptionKey:
                     [NSString stringWithFormat:
-                     @"ISO 8583 parsing failed. Error code: %d",
-                     status]
+                     @"ISO 8583 parsing failed (%d): %s",
+                     status,
+                     iso8583_error_string(status)]
             }];
         }
 
         return nil;
     }
 
-    NSMutableDictionary *fields =
+    NSMutableDictionary<NSString *, NSString *> *fields =
         [NSMutableDictionary dictionary];
 
     fields[@"mti"] = [NSString stringWithUTF8String:parsedMessage.mti];
-    fields[@"bitmap"] = [NSString stringWithUTF8String:parsedMessage.bitmap];
+    fields[@"bitmap"] = [NSString stringWithUTF8String:parsedMessage.primary_bitmap];
 
     if (parsedMessage.has_secondary_bitmap) {
         fields[@"secondaryBitmap"] =
             [NSString stringWithUTF8String:parsedMessage.secondary_bitmap];
     }
 
-    if (parsedMessage.has_de2)   fields[@"2"]   = [NSString stringWithUTF8String:parsedMessage.de2];
-    if (parsedMessage.has_de3)   fields[@"3"]   = [NSString stringWithUTF8String:parsedMessage.de3];
-    if (parsedMessage.has_de4)   fields[@"4"]   = [NSString stringWithUTF8String:parsedMessage.de4];
-    if (parsedMessage.has_de11)  fields[@"11"]  = [NSString stringWithUTF8String:parsedMessage.de11];
-    if (parsedMessage.has_de18)  fields[@"18"]  = [NSString stringWithUTF8String:parsedMessage.de18];
-    if (parsedMessage.has_de22)  fields[@"22"]  = [NSString stringWithUTF8String:parsedMessage.de22];
-    if (parsedMessage.has_de25)  fields[@"25"]  = [NSString stringWithUTF8String:parsedMessage.de25];
-    if (parsedMessage.has_de37)  fields[@"37"]  = [NSString stringWithUTF8String:parsedMessage.de37];
-    if (parsedMessage.has_de38)  fields[@"38"]  = [NSString stringWithUTF8String:parsedMessage.de38];
-    if (parsedMessage.has_de39)  fields[@"39"]  = [NSString stringWithUTF8String:parsedMessage.de39];
-    if (parsedMessage.has_de41)  fields[@"41"]  = [NSString stringWithUTF8String:parsedMessage.de41];
-    if (parsedMessage.has_de42)  fields[@"42"]  = [NSString stringWithUTF8String:parsedMessage.de42];
-    if (parsedMessage.has_de43)  fields[@"43"]  = [NSString stringWithUTF8String:parsedMessage.de43];
-    if (parsedMessage.has_de49)  fields[@"49"]  = [NSString stringWithUTF8String:parsedMessage.de49];
-    if (parsedMessage.has_de54)  fields[@"54"]  = [NSString stringWithUTF8String:parsedMessage.de54];
-    if (parsedMessage.has_de102) fields[@"102"] = [NSString stringWithUTF8String:parsedMessage.de102];
+    const char *bytes = (const char *)data.bytes;
+
+    for (int i = 0; i < parsedMessage.field_count; i++) {
+
+        ISO8583FieldRef ref = parsedMessage.fields[i];
+
+        NSString *value = [[NSString alloc]
+            initWithBytes:bytes + ref.offset
+                   length:ref.length
+                 encoding:NSASCIIStringEncoding];
+
+        if (value == nil) {
+            value = @"";
+        }
+
+        fields[[NSString stringWithFormat:@"%d", ref.field_number]] = value;
+    }
 
     return [fields copy];
 }

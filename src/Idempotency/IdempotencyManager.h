@@ -25,6 +25,11 @@ typedef NS_ENUM(NSInteger, IdempotencyResult) {
           merchantID:(NSString *)merchantID
        idempotencyKey:(NSString *)idempotencyKey;
 
+- (BOOL)fetchRecordWithMerchantID:(NSString *)merchantID
+                   idempotencyKey:(NSString *)idempotencyKey
+                           status:(NSString * _Nullable * _Nullable)status
+                     responseJSON:(NSString * _Nullable * _Nullable)responseJSON;
+
 @end
 
 NS_ASSUME_NONNULL_END
