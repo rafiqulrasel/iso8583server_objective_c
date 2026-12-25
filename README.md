@@ -160,8 +160,9 @@ A socket may have multiple transactions in flight at once; each request receives
 
 ### Idempotency
 
-- Replaying the same `idempotencyKey` (or the same `code` when no key is supplied) returns the stored result without reprocessing.
-- Reusing the same key with a different `code` returns `{"code":"ERROR: Idempotency key conflict"}`.
+- An `idempotencyKey` can be used only once per merchant; it is never reprocessed. Reusing a key — even with the same `code` — is rejected with `{"code":"ERROR: Duplicate idempotency key"}`.
+- Reusing the same key with a different `code` returns `{"code":"ERROR: Idempotency key conflict"}` (checked first).
+- When no key is supplied, a deterministic key is derived from a hash of `code`; sending the same `code` again without a key is therefore also rejected as a duplicate.
 - Records move through `PROCESSING` → `COMPLETED` / `FAILED` / `TIMEOUT` / `QUEUE_PUBLISH_FAILED`.
 
 ### POS vs Standard/ATM Responses

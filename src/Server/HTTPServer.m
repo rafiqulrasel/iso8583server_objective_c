@@ -444,20 +444,9 @@ static void pendingTimerCallback(void *argument) {
             return;
 
         case IdempotencyResultExisting: {
-
-            if (isTerminalStatus(oldStatus)) {
-                NSString *body = responseBodyForStatus(oldStatus, oldResponse);
-                mg_ws_printf(connection, WEBSOCKET_OP_TEXT, "%s",
-                             codeJSONString(body).UTF8String);
-                return;
-            }
-
-            // Still processing: track it and wait for the worker.
-            [self trackConnection:connection
-                       merchantID:merchantID
-                   idempotencyKey:idempotencyKey
-                 timeoutSeconds:[DeadlineManager defaultTimeoutSeconds]];
-
+            // Duplicate idempotency key: reject instead of returning the stored result.
+            mg_ws_printf(connection, WEBSOCKET_OP_TEXT, "%s",
+                         codeJSONString(@"ERROR: Duplicate idempotency key").UTF8String);
             return;
         }
 
