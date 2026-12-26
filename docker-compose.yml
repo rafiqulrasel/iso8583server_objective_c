@@ -35,7 +35,7 @@ services:
       - path: .env
         required: false
     environment:
-      SERVER_PORT: ${SERVER_PORT:-8080}
+      SERVER_PORT: ${SERVER_PORT:-8085}
       WORKER_COUNT: ${WORKER_COUNT:-4}
       REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-15}
       DEFAULT_MERCHANT_ID: ${DEFAULT_MERCHANT_ID:-DEMO-MERCHANT}
@@ -48,7 +48,7 @@ services:
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-change_me_strong_password}
       RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-iso8583.transactions}
     ports:
-      - "${SERVER_PORT:-8080}:${SERVER_PORT:-8080}"
+      - "${SERVER_PORT:-8085}:${SERVER_PORT:-8085}"
     volumes:
       - ./data:/app/data
 

@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   build-and-deploy:
-    name: Pull, Build Image & Run Live on 8080
+    name: Pull, Build Image & Run Live on 8085
     runs-on: [self-hosted, Windows]
 
     defaults:
@@ -20,7 +20,7 @@ jobs:
         shell: powershell
 
     env:
-      SERVER_PORT: ${{ vars.SERVER_PORT || '8080' }}
+      SERVER_PORT: ${{ vars.SERVER_PORT || '8085' }}
       WORKER_COUNT: ${{ vars.WORKER_COUNT || '4' }}
       REQUEST_TIMEOUT_SECONDS: ${{ vars.REQUEST_TIMEOUT_SECONDS || '15' }}
       DEFAULT_MERCHANT_ID: ${{ vars.DEFAULT_MERCHANT_ID || 'DEMO-MERCHANT' }}
