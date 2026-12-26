@@ -4,10 +4,11 @@
 
 + (NSISO8601DateFormatter *)sharedFormatter {
     static NSISO8601DateFormatter *formatter = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        formatter = [[NSISO8601DateFormatter alloc] init];
-    });
+    @synchronized (self) {
+        if (formatter == nil) {
+            formatter = [[NSISO8601DateFormatter alloc] init];
+        }
+    }
     return formatter;
 }
 

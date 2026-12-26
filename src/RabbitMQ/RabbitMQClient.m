@@ -1,8 +1,13 @@
 
 #import "RabbitMQClient.h"
 
+#if __has_include(<rabbitmq-c/amqp.h>)
 #import <rabbitmq-c/amqp.h>
 #import <rabbitmq-c/tcp_socket.h>
+#else
+#import <amqp.h>
+#import <amqp_tcp_socket.h>
+#endif
 
 @interface RabbitMQClient ()
 

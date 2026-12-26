@@ -243,19 +243,81 @@ The repository includes a multi-stage [Dockerfile](Dockerfile) (Ubuntu 24.04 + G
    docker compose down
    ```
 
-## CI/CD with GitHub Actions (Self-Hosted Windows Runner)
+## CI/CD with GitHub Actions
 
-The workflow [.github/workflows/deploy-windows.yml](.github/workflows/deploy-windows.yml) automatically runs on every push to `main` (or manual trigger):
+Two workflows run on GitHub Actions:
 
-1. Pulls the latest code (`actions/checkout@v4`).
-2. Builds the Docker image (`docker compose build --pull`).
-3. Deploys RabbitMQ and `iso8583-server` live on port `8080` (`docker compose up -d --force-recreate`).
-4. Verifies `http://localhost:8080/health`.
+| Workflow | Trigger | Runner | What it does |
+| --- | --- | --- | --- |
+| [ci.yml](.github/workflows/ci.yml) | Push to `main`, pull requests, manual | `ubuntu-latest` (GitHub-hosted) | Runs unit tests (Docker `test` stage) and a WebSocket integration smoke test against a live RabbitMQ + server stack. |
+| [deploy-windows.yml](.github/workflows/deploy-windows.yml) | Push to `main`, manual | `[self-hosted, Windows]` (your Windows machine) | Runs the unit tests, builds the Docker image, deploys RabbitMQ and `iso8583-server` live on port `8080`. |
+
+### CI Pipeline (`ci.yml`)
+
+On every push to `main` and every pull request:
+
+1. **Unit Tests** — `docker build --target test .` compiles and runs `test_iso8583`, `test_iso8583_decoder`, `test_iso8583_encoder` and `test_iso8583_roundtrip` inside the GNUstep builder image (see the `test` stage in [Dockerfile](Dockerfile)).
+2. **WebSocket Smoke Test** — starts `rabbitmq:3.13-management` and the runtime image, waits for `GET /health`, then runs [.github/scripts/ws-smoke-test.js](.github/scripts/ws-smoke-test.js) which sends real WebSocket messages to `ws://localhost:8080/ws/transaction` and checks:
+   - a valid `0200` message returns a `0210` response
+   - the same `idempotencyKey` + same code returns `ERROR: Duplicate idempotency key`
+   - the same `idempotencyKey` + different code returns `ERROR: Idempotency key conflict`
+   - a new `idempotencyKey` returns a new `0210` response
+   - an invalid ISO 8583 message returns an `ERROR: ...` response
+
+No secrets or self-hosted runner are needed for CI; both jobs run on free GitHub-hosted Ubuntu runners. The Docker build cache is stored in GitHub Actions cache (`type=gha`), so the GNUstep layers are only rebuilt when the `Dockerfile` changes.
+
+### Deploy Pipeline (`deploy-windows.yml`)
+
+The deploy workflow automatically runs on every push to `main` (or manual trigger):
+
+1. Pulls the latest code over SSH using the `DEPLOY_SSH_KEY` deploy key (`actions/checkout@v4` with `ssh-key`).
+2. Generates a `.env` file from the workflow environment/secrets so the compose stack and the job always use the same values.
+3. Runs the unit tests (`docker build --target test .`). If tests fail, the deploy stops and the currently running containers are left untouched.
+4. Builds the Docker image (`docker compose build --pull`). The image compiles GNUstep (`libobjc2`, `libdispatch`, `gnustep-make`, `gnustep-base`) from source on first build, so it takes several minutes; later builds reuse the cached layers unless the `Dockerfile` changes.
+5. Deploys RabbitMQ and `iso8583-server` live on port `8080` (`docker compose up -d --force-recreate`).
+6. Verifies `http://localhost:${{ env.SERVER_PORT || '8080' }}/health`.
 
 ### Windows Runner Setup Steps
 
-1. Install **Docker Desktop for Windows** (WSL2 backend enabled, Linux containers mode) and ensure PowerShell 7 (`pwsh`) is installed.
-2. In your GitHub repo, go to **Settings → Actions → Runners → New self-hosted runner → Windows**, and run the provided PowerShell commands on your Windows machine to register and start the runner (with labels `self-hosted` and `Windows`).
-3. In **Settings → Secrets and variables → Actions**, add the repository secret:
-   - `RABBITMQ_PASSWORD`: strong password for RabbitMQ.
-4. Push to `main` (or trigger **Actions → Build and Deploy on Windows (Port 8080) → Run workflow**). The service will build and go live at `http://localhost:8080`.
+1. **Prepare the Windows machine**
+   - Enable **WSL2** (`wsl --install` in an elevated PowerShell, then reboot) and install **Docker Desktop for Windows** with the **WSL2 backend** enabled and **Linux containers** mode.
+   - Make sure the Docker Desktop VM has enough memory (default is 50% of RAM; `gnustep-base` compilation needs about 8 GB — if the build is OOM-killed, raise `memory=` in `%UserProfile%\.wslconfig` and run `wsl --shutdown`).
+   - Install **PowerShell 7** (`pwsh`): `winget install --id Microsoft.PowerShell --source winget`. The workflow uses `shell: pwsh`.
+   - Install **Git for Windows** (includes `ssh`/`ssh-keygen`): `winget install --id Git.Git --source winget`.
+   - Verify from PowerShell: `docker --version`, `docker compose version`, `docker info`, `git --version`.
+
+2. **Create an SSH deploy key for git**
+   - Generate a dedicated key pair on the Windows machine (or anywhere you trust):
+     ```powershell
+     ssh-keygen -t ed25519 -C "github-actions-deploy-key" -f $env:USERPROFILE\.ssh\iso8583_deploy
+     ```
+   - Add the **public** key (`$env:USERPROFILE\.ssh\iso8583_deploy.pub`) to the GitHub repository under **Settings → Deploy keys → Add deploy key**. Leave “Allow write access” unchecked unless the workflow needs to push (it only pulls, so read-only is enough).
+   - Copy the **private** key contents (`$env:USERPROFILE\.ssh\iso8583_deploy`) into a repository secret named `DEPLOY_SSH_KEY` (**Settings → Secrets and variables → Actions → Secrets**). Include the full `-----BEGIN OPENSSH PRIVATE KEY-----` … `-----END OPENSSH PRIVATE KEY-----` block.
+   - The workflow passes this secret to `actions/checkout@v4` (`ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}`), which configures the runner's git to fetch from `git@github.com:...` over SSH and removes the key after the job.
+   - Optional: GitHub’s SSH host key is added by the action automatically (`ssh-known-hosts` is only needed for extra hosts). If your organization blocks SSH port 22, use SSH over port 443 as described in GitHub’s docs (“Using SSH over the HTTPS port”).
+
+3. **Register the self-hosted runner**
+   - In your GitHub repo: **Settings → Actions → Runners → New self-hosted runner → Windows**, then copy and run the provided PowerShell commands on the Windows machine (download, `config.cmd`, `run.cmd`).
+   - Use the default labels (`self-hosted`, `Windows`, `X64`) — the workflow selects `runs-on: [self-hosted, Windows]`.
+   - Install the runner as a service so it starts automatically: run `.\svc.cmd install` and `.\svc.cmd start` (or run `.\run.cmd` interactively to watch the logs).
+   - **Important:** the runner service must run under the same Windows user that has Docker Desktop running, or start Docker Desktop at logon for that user; otherwise `docker info` in the workflow fails with “cannot connect to the Docker daemon”.
+
+4. **Configure repository secret and optional variables**
+   - **Settings → Secrets and variables → Actions → Secrets**: add `RABBITMQ_PASSWORD` (strong password used for both RabbitMQ and the server) and `DEPLOY_SSH_KEY` (private key from step 2).
+   - **Settings → Secrets and variables → Actions → Variables** (optional overrides; defaults shown):
+     - `SERVER_PORT` (`8080`), `WORKER_COUNT` (`4`), `REQUEST_TIMEOUT_SECONDS` (`15`)
+     - `DEFAULT_MERCHANT_ID` (`DEMO-MERCHANT`), `DEFAULT_POS_MERCHANT_ID` (`POS-MERCHANT`)
+     - `SQLITE_DB_PATH` (`/app/data/idempotency.sqlite3`)
+     - `RABBITMQ_HOST` (`rabbitmq`), `RABBITMQ_PORT` (`5672`), `RABBITMQ_MGMT_PORT` (`15672`)
+     - `RABBITMQ_VHOST` (`iso8583_vhost`), `RABBITMQ_USER` (`iso8583_app`), `RABBITMQ_QUEUE` (`iso8583.transactions`)
+   - Do not commit a `.env` file: the workflow writes `.env` in the runner workspace on every run from these values. If someone changes the password after RabbitMQ has already created its `rabbitmq_data` volume, run `docker compose down -v` once (or delete the `rabbitmq_data` volume) so RabbitMQ re-creates the user with the new password.
+
+5. **Trigger and verify**
+   - Push to `main` (or open **Actions → Build and Deploy on Windows (Port 8080) → Run workflow**).
+   - On the Windows machine, verify:
+     ```powershell
+     docker compose ps
+     curl.exe http://localhost:8080/health
+     docker compose logs --tail=100 iso8583-server
+     ```
+   - The WebSocket endpoint is `ws://localhost:8080/ws/transaction` and the RabbitMQ management UI is at `http://localhost:15672`.

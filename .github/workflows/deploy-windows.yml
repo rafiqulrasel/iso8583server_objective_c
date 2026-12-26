@@ -14,13 +14,17 @@ jobs:
   build-and-deploy:
     name: Pull, Build Image & Run Live on 8080
     runs-on: [self-hosted, Windows]
-    shell: pwsh
+
+    defaults:
+      run:
+        shell: powershell
 
     env:
       SERVER_PORT: ${{ vars.SERVER_PORT || '8080' }}
       WORKER_COUNT: ${{ vars.WORKER_COUNT || '4' }}
       REQUEST_TIMEOUT_SECONDS: ${{ vars.REQUEST_TIMEOUT_SECONDS || '15' }}
       DEFAULT_MERCHANT_ID: ${{ vars.DEFAULT_MERCHANT_ID || 'DEMO-MERCHANT' }}
+      DEFAULT_POS_MERCHANT_ID: ${{ vars.DEFAULT_POS_MERCHANT_ID || 'POS-MERCHANT' }}
       SQLITE_DB_PATH: ${{ vars.SQLITE_DB_PATH || '/app/data/idempotency.sqlite3' }}
       RABBITMQ_HOST: ${{ vars.RABBITMQ_HOST || 'rabbitmq' }}
       RABBITMQ_PORT: ${{ vars.RABBITMQ_PORT || '5672' }}
@@ -31,10 +35,26 @@ jobs:
       RABBITMQ_PASSWORD: ${{ secrets.RABBITMQ_PASSWORD || 'change_me_strong_password' }}
 
     steps:
-      - name: Pull latest code
+      - name: Check Git & SSH client
+        run: |
+          git --version
+          $ssh = Get-Command ssh -ErrorAction SilentlyContinue
+          if ($ssh) {
+            # ssh -V writes to stderr; relax Stop preference so it does not fail the step.
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            & $ssh.Source -V 2>&1 | Write-Host
+            $ErrorActionPreference = $previous
+          } else {
+            Write-Host "ssh not found on PATH (Git for Windows SSH will be used by actions/checkout)"
+          }
+
+      - name: Pull latest code (SSH deploy key)
         uses: actions/checkout@v4
         with:
           clean: true
+          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
+          persist-credentials: false
 
       - name: Check Docker & Docker Compose
         run: |
@@ -42,31 +62,46 @@ jobs:
           docker compose version
           docker info
 
-      - name: Copy .env.example to .env if missing
+      - name: Generate .env from workflow environment
         run: |
-          if (-not (Test-Path ".\.env")) {
-            Copy-Item ".env.example" ".env"
-            Write-Host "Created .env from .env.example"
-          } else {
-            Write-Host ".env already exists, keeping existing file"
-          }
+          $envContent = @"
+          SERVER_PORT=$env:SERVER_PORT
+          WORKER_COUNT=$env:WORKER_COUNT
+          REQUEST_TIMEOUT_SECONDS=$env:REQUEST_TIMEOUT_SECONDS
+          DEFAULT_MERCHANT_ID=$env:DEFAULT_MERCHANT_ID
+          DEFAULT_POS_MERCHANT_ID=$env:DEFAULT_POS_MERCHANT_ID
+          SQLITE_DB_PATH=$env:SQLITE_DB_PATH
+          RABBITMQ_HOST=$env:RABBITMQ_HOST
+          RABBITMQ_PORT=$env:RABBITMQ_PORT
+          RABBITMQ_MGMT_PORT=$env:RABBITMQ_MGMT_PORT
+          RABBITMQ_VHOST=$env:RABBITMQ_VHOST
+          RABBITMQ_USER=$env:RABBITMQ_USER
+          RABBITMQ_PASSWORD=$env:RABBITMQ_PASSWORD
+          RABBITMQ_QUEUE=$env:RABBITMQ_QUEUE
+          "@
+          $envContent | Set-Content -Path ".env" -Encoding ascii
+          Write-Host "Generated .env from workflow environment"
 
       - name: Ensure persistent data directory exists
         run: |
           New-Item -ItemType Directory -Force -Path ".\data" | Out-Null
 
+      - name: Run unit tests (Docker test stage)
+        run: |
+          docker build --target test .
+
       - name: Build Docker image
         run: |
           docker compose build --pull
 
-      - name: Deploy containers live on port 8080
+      - name: Deploy containers live on port ${{ env.SERVER_PORT }}
         run: |
           docker compose down --remove-orphans
           docker compose up -d --force-recreate
 
-      - name: Wait for health check on port 8080
+      - name: Wait for health check on port ${{ env.SERVER_PORT }}
         run: |
-          $url = "http://localhost:8080/health"
+          $url = "http://localhost:$env:SERVER_PORT/health"
           $maxAttempts = 15
           for ($i = 1; $i -le $maxAttempts; $i++) {
             try {
@@ -81,6 +116,11 @@ jobs:
           Write-Host "Container logs:"
           docker compose logs --tail=100
           exit 1
+
+      - name: Remove old replaced image
+        if: success()
+        run: |
+          docker image prune -f
 
       - name: Show running containers
         if: always()

@@ -1,0 +1,160 @@
+name: CI (Unit Tests & WebSocket Smoke Test)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Unit Tests (Docker test stage)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build test stage and run unit tests
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: test
+          load: false
+          cache-from: type=gha,scope=iso8583-builder
+          cache-to: type=gha,mode=max,scope=iso8583-builder
+
+  websocket-smoke:
+    name: WebSocket Integration Smoke Test
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          load: true
+          tags: iso8583-server:ci
+          cache-from: type=gha,scope=iso8583-builder
+          cache-to: type=gha,mode=max,scope=iso8583-runtime
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Start RabbitMQ and server containers
+        run: |
+          set -euo pipefail
+
+          start_rabbitmq() {
+            docker rm -f rabbitmq-ci >/dev/null 2>&1 || true
+            docker run -d --name rabbitmq-ci --network iso8583-ci \
+              -e RABBITMQ_DEFAULT_USER=iso8583_app \
+              -e RABBITMQ_DEFAULT_PASS=ci_rabbitmq_password \
+              -e RABBITMQ_DEFAULT_VHOST=iso8583_vhost \
+              rabbitmq:3.13-management
+          }
+
+          docker network create iso8583-ci
+
+          for attempt in 1 2; do
+            echo "Starting RabbitMQ (attempt $attempt/2)..."
+            start_rabbitmq
+
+            ready=false
+            for i in $(seq 1 75); do
+              if ! docker ps --format '{{.Names}}' | grep -qx rabbitmq-ci; then
+                echo "RabbitMQ container exited early:"
+                docker ps -a --filter name=rabbitmq-ci
+                docker logs rabbitmq-ci || true
+                break
+              fi
+              if docker exec rabbitmq-ci rabbitmq-diagnostics -q check_port_connectivity >/dev/null 2>&1; then
+                echo "RabbitMQ is ready on attempt $i"
+                ready=true
+                break
+              fi
+              echo "RabbitMQ attempt $i/75 not ready yet..."
+              sleep 2
+            done
+
+            if [ "$ready" = true ]; then
+              break
+            fi
+            echo "RabbitMQ did not become ready on start attempt $attempt"
+            docker logs --tail=100 rabbitmq-ci || true
+            if [ "$attempt" -eq 2 ]; then
+              exit 1
+            fi
+            echo "Retrying with a fresh RabbitMQ container..."
+          done
+
+          docker run -d --name iso8583-ci --network iso8583-ci \
+            -p 8080:8080 \
+            -e SERVER_PORT=8080 \
+            -e WORKER_COUNT=4 \
+            -e REQUEST_TIMEOUT_SECONDS=15 \
+            -e DEFAULT_MERCHANT_ID=DEMO-MERCHANT \
+            -e DEFAULT_POS_MERCHANT_ID=POS-MERCHANT \
+            -e SQLITE_DB_PATH=/app/data/idempotency.sqlite3 \
+            -e RABBITMQ_HOST=rabbitmq-ci \
+            -e RABBITMQ_PORT=5672 \
+            -e RABBITMQ_VHOST=iso8583_vhost \
+            -e RABBITMQ_USER=iso8583_app \
+            -e RABBITMQ_PASSWORD=ci_rabbitmq_password \
+            -e RABBITMQ_QUEUE=iso8583.transactions \
+            iso8583-server:ci
+
+      - name: Wait for health check
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/health; then
+              echo ""
+              echo "Server is healthy on attempt $i"
+              exit 0
+            fi
+            echo "Attempt $i/30 not ready yet..."
+            sleep 2
+          done
+          echo "Server did not become healthy in time"
+          docker logs iso8583-ci || true
+          docker logs rabbitmq-ci || true
+          exit 1
+
+      - name: Run WebSocket smoke test
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/ws-smoke" ws@8 --no-audit --no-fund
+          NODE_PATH="$RUNNER_TEMP/ws-smoke/node_modules" node .github/scripts/ws-smoke-test.js
+
+      - name: Show container logs on failure
+        if: failure()
+        run: |
+          docker logs --tail=200 iso8583-ci || true
+          docker logs --tail=200 rabbitmq-ci || true
+
+      - name: Clean up containers
+        if: always()
+        run: |
+          docker rm -f iso8583-ci rabbitmq-ci || true
+          docker network rm iso8583-ci || true
