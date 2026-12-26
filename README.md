@@ -250,7 +250,7 @@ Two workflows run on GitHub Actions:
 | Workflow | Trigger | Runner | What it does |
 | --- | --- | --- | --- |
 | [ci.yml](.github/workflows/ci.yml) | Push to `main`, pull requests, manual | `ubuntu-latest` (GitHub-hosted) | Runs unit tests (Docker `test` stage) and a WebSocket integration smoke test against a live RabbitMQ + server stack. |
-| [deploy-windows.yml](.github/workflows/deploy-windows.yml) | Push to `main`, manual | `[self-hosted, Windows]` (your Windows machine) | Runs the unit tests, builds the Docker image, deploys RabbitMQ and `iso8583-server` live on port `8080`. |
+| [deploy-windows.yml](.github/workflows/deploy-windows.yml) | Push to `main`, manual | `[self-hosted, Windows]` (your Windows machine) | Pulls the latest code via SSH deploy key, runs the unit tests, builds the Docker image, deploys RabbitMQ and `iso8583-server` live on port `8080`. |
 
 ### CI Pipeline (`ci.yml`)
 
@@ -282,7 +282,7 @@ The deploy workflow automatically runs on every push to `main` (or manual trigge
 1. **Prepare the Windows machine**
    - Enable **WSL2** (`wsl --install` in an elevated PowerShell, then reboot) and install **Docker Desktop for Windows** with the **WSL2 backend** enabled and **Linux containers** mode.
    - Make sure the Docker Desktop VM has enough memory (default is 50% of RAM; `gnustep-base` compilation needs about 8 GB — if the build is OOM-killed, raise `memory=` in `%UserProfile%\.wslconfig` and run `wsl --shutdown`).
-   - Install **PowerShell 7** (`pwsh`): `winget install --id Microsoft.PowerShell --source winget`. The workflow uses `shell: pwsh`.
+   - PowerShell is already included on Windows (Windows PowerShell 5.1). PowerShell 7 (`pwsh`) is optional; the workflow uses `defaults.run.shell: powershell`, which resolves to the preinstalled Windows PowerShell on the runner.
    - Install **Git for Windows** (includes `ssh`/`ssh-keygen`): `winget install --id Git.Git --source winget`.
    - Verify from PowerShell: `docker --version`, `docker compose version`, `docker info`, `git --version`.
 

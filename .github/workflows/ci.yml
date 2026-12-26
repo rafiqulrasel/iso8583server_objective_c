@@ -88,7 +88,10 @@ jobs:
                 docker logs rabbitmq-ci || true
                 break
               fi
-              if docker exec rabbitmq-ci rabbitmq-diagnostics -q check_port_connectivity >/dev/null 2>&1; then
+              # Run as the rabbitmq user: a root `docker exec` creates a root-owned
+              # /var/lib/rabbitmq/.erlang.cookie before the broker starts, which then
+              # crashes the broker with "Error when reading /var/lib/rabbitmq/.erlang.cookie: eacces".
+              if docker exec -u rabbitmq rabbitmq-ci rabbitmq-diagnostics -q check_port_connectivity >/dev/null 2>&1; then
                 echo "RabbitMQ is ready on attempt $i"
                 ready=true
                 break
