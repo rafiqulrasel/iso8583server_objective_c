@@ -24,6 +24,11 @@ jobs:
       WINDOWS_APP_DIR: ${{ vars.WINDOWS_APP_DIR || 'C:\apps\objective-c-iso8583-server' }}
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: deploy-windows.ps1
+
       - name: Validate required SSH secrets
         run: |
           set -euo pipefail
@@ -44,10 +49,16 @@ jobs:
           ssh-keyscan -p "$WINDOWS_SSH_PORT" "$WINDOWS_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
           chmod 644 "$HOME/.ssh/known_hosts"
 
-      - name: Trigger deploy-windows.ps1 on Windows host
+      - name: Upload and execute deploy-windows.ps1 on Windows host
         run: |
           set -euo pipefail
-          REMOTE_SCRIPT="${WINDOWS_APP_DIR}\\deploy-windows.ps1"
+          scp -i "$HOME/.ssh/windows_deploy" \
+            -P "$WINDOWS_SSH_PORT" \
+            -o StrictHostKeyChecking=accept-new \
+            -o BatchMode=yes \
+            deploy-windows.ps1 \
+            "${WINDOWS_USER}@${WINDOWS_HOST}:deploy-windows.ps1"
+
           ssh -i "$HOME/.ssh/windows_deploy" \
             -p "$WINDOWS_SSH_PORT" \
             -o StrictHostKeyChecking=accept-new \
@@ -55,7 +66,7 @@ jobs:
             -o ServerAliveInterval=30 \
             -o ServerAliveCountMax=10 \
             "${WINDOWS_USER}@${WINDOWS_HOST}" \
-            "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"${REMOTE_SCRIPT}\""
+            "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File deploy-windows.ps1 -AppDir \"${WINDOWS_APP_DIR}\""
 
       - name: Clean up SSH key
         if: always()
