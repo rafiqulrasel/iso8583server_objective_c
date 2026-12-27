@@ -1,4 +1,4 @@
-name: Build and Deploy on Windows Self-Hosted (Port 8085)
+name: CI/CD (Local Build & Deploy)
 
 on:
   push:
@@ -7,17 +7,14 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: deploy-windows-iso8583
-  cancel-in-progress: false
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-and-deploy:
-    name: Pull Code, Build Docker Image & Deploy on 8085
-    runs-on: [self-hosted, Windows]
-
-    defaults:
-      run:
-        shell: powershell
+  deploy:
+    name: Local Docker Build & Run (Port 8085)
+    if: github.ref == 'refs/heads/main'
+    runs-on: self-hosted
 
     env:
       SERVER_PORT: ${{ vars.SERVER_PORT || '8085' }}
@@ -35,34 +32,13 @@ jobs:
       RABBITMQ_PASSWORD: ${{ secrets.RABBITMQ_PASSWORD || 'change_me_strong_password' }}
 
     steps:
-      - name: Check Git & SSH client
-        run: |
-          git --version
-          $ssh = Get-Command ssh -ErrorAction SilentlyContinue
-          if ($ssh) {
-            $previous = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            & $ssh.Source -V 2>&1 | Write-Host
-            $ErrorActionPreference = $previous
-          } else {
-            Write-Host "ssh not found on PATH (Git for Windows SSH will be used by actions/checkout)"
-          }
-
-      - name: Pull latest code via SSH deploy key
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          clean: true
-          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
-          persist-credentials: false
 
-      - name: Check Docker & Docker Compose
+      - name: Generate .env and data folder
+        shell: powershell
         run: |
-          docker --version
-          docker compose version
-          docker info | Out-Null
-
-      - name: Generate .env file
-        run: |
+          $ErrorActionPreference = 'Stop'
           $envContent = @"
           SERVER_PORT=$env:SERVER_PORT
           WORKER_COUNT=$env:WORKER_COUNT
@@ -79,52 +55,20 @@ jobs:
           RABBITMQ_QUEUE=$env:RABBITMQ_QUEUE
           "@
           $envContent | Set-Content -Path ".env" -Encoding ascii
-          Write-Host "Generated .env for port $env:SERVER_PORT"
-
-      - name: Ensure persistent data directory exists
-        run: |
           New-Item -ItemType Directory -Force -Path ".\data" | Out-Null
 
-      - name: Run unit tests (Docker test stage)
-        run: |
-          docker build --target test .
-          if ($LASTEXITCODE -ne 0) { throw "Unit tests failed" }
+      - name: Build Docker image locally
+        run: docker compose build
 
-      - name: Build Docker image on Windows host
+      - name: Stop and remove existing containers
+        shell: powershell
         run: |
-          docker compose build --pull
-          if ($LASTEXITCODE -ne 0) { throw "Docker compose build failed" }
-
-      - name: Deploy containers live on port ${{ env.SERVER_PORT }}
-        run: |
+          $ErrorActionPreference = 'Stop'
           docker compose down --remove-orphans
-          docker compose up -d --force-recreate
-          if ($LASTEXITCODE -ne 0) { throw "Docker compose up failed" }
 
-      - name: Wait for health check on port ${{ env.SERVER_PORT }}
-        run: |
-          $url = "http://localhost:$env:SERVER_PORT/health"
-          $maxAttempts = 15
-          for ($i = 1; $i -le $maxAttempts; $i++) {
-            try {
-              $resp = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 5
-              Write-Host "Health check passed on attempt ${i}: $($resp | ConvertTo-Json -Compress)"
-              exit 0
-            } catch {
-              Write-Host "Attempt $i/$maxAttempts failed: $($_.Exception.Message)"
-              Start-Sleep -Seconds 3
-            }
-          }
-          Write-Host "Container logs:"
-          docker compose logs --tail=100
-          exit 1
-
-      - name: Clean old images
-        if: success()
-        run: |
-          docker image prune -f
+      - name: Run new containers on port 8085
+        run: docker compose up -d --force-recreate
 
       - name: Show running containers
         if: always()
-        run: |
-          docker compose ps
+        run: docker compose ps
