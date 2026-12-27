@@ -124,6 +124,12 @@ jobs:
           Remove-Item -Path $envFile -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $appDir 'data') | Out-Null
 
+          # Avoid Windows Credential Manager error over SSH ("A specified logon session does not exist")
+          $dockerCfg = Join-Path $env:TEMP 'docker-ci-config'
+          New-Item -ItemType Directory -Force -Path $dockerCfg | Out-Null
+          Set-Content -Path (Join-Path $dockerCfg 'config.json') -Value '{}' -Encoding ascii
+          $env:DOCKER_CONFIG = $dockerCfg
+
           docker compose build
           if ($LASTEXITCODE -ne 0) { throw "Docker compose build failed" }
 
