@@ -1,4 +1,4 @@
-name: CI/CD (Local Build & Deploy)
+name: CI/CD (Deploy to Windows via SSH on Port 8085)
 
 on:
   push:
@@ -12,11 +12,18 @@ concurrency:
 
 jobs:
   deploy:
-    name: Local Docker Build & Run (Port 8085)
+    name: SSH Deploy to Windows Host (Port 8085)
     if: github.ref == 'refs/heads/main'
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
 
     env:
+      WINDOWS_HOST: ${{ secrets.WINDOWS_HOST }}
+      WINDOWS_USER: ${{ secrets.WINDOWS_USER }}
+      WINDOWS_SSH_PORT: ${{ secrets.WINDOWS_SSH_PORT || '22' }}
+      WINDOWS_SSH_KEY: ${{ secrets.WINDOWS_SSH_KEY }}
+      WINDOWS_APP_DIR: ${{ vars.WINDOWS_APP_DIR || 'C:\apps\objective-c-iso8583-server' }}
+      REPO_URL: ${{ vars.REPO_URL || format('https://github.com/{0}.git', github.repository) }}
+      DEPLOY_BRANCH: main
       SERVER_PORT: ${{ vars.SERVER_PORT || '8085' }}
       WORKER_COUNT: ${{ vars.WORKER_COUNT || '4' }}
       REQUEST_TIMEOUT_SECONDS: ${{ vars.REQUEST_TIMEOUT_SECONDS || '15' }}
@@ -32,43 +39,122 @@ jobs:
       RABBITMQ_PASSWORD: ${{ secrets.RABBITMQ_PASSWORD || 'change_me_strong_password' }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Generate .env and data folder
-        shell: powershell
+      - name: Validate required SSH secrets
         run: |
-          $ErrorActionPreference = 'Stop'
-          $envContent = @"
-          SERVER_PORT=$env:SERVER_PORT
-          WORKER_COUNT=$env:WORKER_COUNT
-          REQUEST_TIMEOUT_SECONDS=$env:REQUEST_TIMEOUT_SECONDS
-          DEFAULT_MERCHANT_ID=$env:DEFAULT_MERCHANT_ID
-          DEFAULT_POS_MERCHANT_ID=$env:DEFAULT_POS_MERCHANT_ID
-          SQLITE_DB_PATH=$env:SQLITE_DB_PATH
-          RABBITMQ_HOST=$env:RABBITMQ_HOST
-          RABBITMQ_PORT=$env:RABBITMQ_PORT
-          RABBITMQ_MGMT_PORT=$env:RABBITMQ_MGMT_PORT
-          RABBITMQ_VHOST=$env:RABBITMQ_VHOST
-          RABBITMQ_USER=$env:RABBITMQ_USER
-          RABBITMQ_PASSWORD=$env:RABBITMQ_PASSWORD
-          RABBITMQ_QUEUE=$env:RABBITMQ_QUEUE
-          "@
-          $envContent | Set-Content -Path ".env" -Encoding ascii
-          New-Item -ItemType Directory -Force -Path ".\data" | Out-Null
+          set -euo pipefail
+          for name in WINDOWS_HOST WINDOWS_USER WINDOWS_SSH_KEY; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required GitHub secret: $name"
+              exit 1
+            fi
+          done
 
-      - name: Build Docker image locally
-        run: docker compose build
-
-      - name: Stop and remove existing containers
-        shell: powershell
+      - name: Set up SSH key from secret
         run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$WINDOWS_SSH_KEY" > "$HOME/.ssh/windows_deploy"
+          chmod 600 "$HOME/.ssh/windows_deploy"
+          ssh-keyscan -p "$WINDOWS_SSH_PORT" "$WINDOWS_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
+          chmod 644 "$HOME/.ssh/known_hosts"
+
+      - name: Generate deployment script and .env
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/iso8583.env" <<EOF
+          WINDOWS_APP_DIR=${WINDOWS_APP_DIR}
+          REPO_URL=${REPO_URL}
+          DEPLOY_BRANCH=${DEPLOY_BRANCH}
+          SERVER_PORT=${SERVER_PORT}
+          WORKER_COUNT=${WORKER_COUNT}
+          REQUEST_TIMEOUT_SECONDS=${REQUEST_TIMEOUT_SECONDS}
+          DEFAULT_MERCHANT_ID=${DEFAULT_MERCHANT_ID}
+          DEFAULT_POS_MERCHANT_ID=${DEFAULT_POS_MERCHANT_ID}
+          SQLITE_DB_PATH=${SQLITE_DB_PATH}
+          RABBITMQ_HOST=${RABBITMQ_HOST}
+          RABBITMQ_PORT=${RABBITMQ_PORT}
+          RABBITMQ_MGMT_PORT=${RABBITMQ_MGMT_PORT}
+          RABBITMQ_VHOST=${RABBITMQ_VHOST}
+          RABBITMQ_USER=${RABBITMQ_USER}
+          RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
+          RABBITMQ_QUEUE=${RABBITMQ_QUEUE}
+          EOF
+
+          cat > "$RUNNER_TEMP/deploy-windows.ps1" <<'PS1'
           $ErrorActionPreference = 'Stop'
+
+          $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+          $envFile = Join-Path $scriptDir 'iso8583.env'
+          if (-not (Test-Path $envFile)) {
+              throw "Missing deployment env file: $envFile"
+          }
+
+          $config = @{}
+          foreach ($line in Get-Content $envFile) {
+              if ($line -match '^\s*([^#=]+?)=(.*)$') {
+                  $config[$matches[1].Trim()] = $matches[2].Trim()
+              }
+          }
+
+          $appDir     = if ($config['WINDOWS_APP_DIR']) { $config['WINDOWS_APP_DIR'] } else { 'C:\apps\objective-c-iso8583-server' }
+          $repoUrl    = $config['REPO_URL']
+          $branch     = if ($config['DEPLOY_BRANCH']) { $config['DEPLOY_BRANCH'] } else { 'main' }
+          $serverPort = if ($config['SERVER_PORT']) { $config['SERVER_PORT'] } else { '8085' }
+
+          if (-not (Test-Path (Join-Path $appDir '.git'))) {
+              $parent = Split-Path -Parent $appDir
+              if ($parent -and -not (Test-Path $parent)) {
+                  New-Item -ItemType Directory -Force -Path $parent | Out-Null
+              }
+              git clone --branch $branch $repoUrl $appDir
+              if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
+          }
+
+          Set-Location $appDir
+          git fetch origin $branch
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
+          git checkout $branch
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
+          git reset --hard "origin/$branch"
+          if ($LASTEXITCODE -ne 0) { throw "git reset failed" }
+
+          Copy-Item -Path $envFile -Destination (Join-Path $appDir '.env') -Force
+          Remove-Item -Path $envFile -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $appDir 'data') | Out-Null
+
+          docker compose build
+          if ($LASTEXITCODE -ne 0) { throw "Docker compose build failed" }
+
           docker compose down --remove-orphans
+          docker compose up -d --force-recreate
+          if ($LASTEXITCODE -ne 0) { throw "Docker compose up failed" }
 
-      - name: Run new containers on port 8085
-        run: docker compose up -d --force-recreate
+          docker compose ps
+          PS1
 
-      - name: Show running containers
+      - name: Upload and run deployment on Windows host
+        run: |
+          set -euo pipefail
+          scp -i "$HOME/.ssh/windows_deploy" \
+            -P "$WINDOWS_SSH_PORT" \
+            -o StrictHostKeyChecking=accept-new \
+            -o BatchMode=yes \
+            "$RUNNER_TEMP/deploy-windows.ps1" \
+            "$RUNNER_TEMP/iso8583.env" \
+            "${WINDOWS_USER}@${WINDOWS_HOST}:"
+
+          ssh -i "$HOME/.ssh/windows_deploy" \
+            -p "$WINDOWS_SSH_PORT" \
+            -o StrictHostKeyChecking=accept-new \
+            -o BatchMode=yes \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=10 \
+            "${WINDOWS_USER}@${WINDOWS_HOST}" \
+            "powershell -NoProfile -ExecutionPolicy Bypass -File deploy-windows.ps1"
+
+      - name: Clean up temporary files and SSH key
         if: always()
-        run: docker compose ps
+        run: |
+          rm -f "$HOME/.ssh/windows_deploy" "$RUNNER_TEMP/iso8583.env" "$RUNNER_TEMP/deploy-windows.ps1"
