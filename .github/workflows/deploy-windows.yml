@@ -1,4 +1,4 @@
-name: Build and Deploy on Windows (Port 8085)
+name: Build and Deploy on Windows via SSH (Port 8085)
 
 on:
   push:
@@ -11,15 +11,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-deploy:
-    name: Pull, Build Image & Run Live on 8085
-    runs-on: [self-hosted, Windows]
-
-    defaults:
-      run:
-        shell: powershell
+  deploy-ssh:
+    name: SSH to Windows, Pull, Build Image & Run Live on 8085
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     env:
+      WINDOWS_HOST: ${{ secrets.WINDOWS_HOST }}
+      WINDOWS_USER: ${{ secrets.WINDOWS_USER }}
+      WINDOWS_SSH_PORT: ${{ secrets.WINDOWS_SSH_PORT || '22' }}
+      WINDOWS_SSH_KEY: ${{ secrets.WINDOWS_SSH_KEY }}
+      WINDOWS_APP_DIR: ${{ vars.WINDOWS_APP_DIR || 'C:\apps\objective-c-iso8583-server' }}
+      REPO_URL: ${{ vars.REPO_URL || format('https://github.com/{0}.git', github.repository) }}
       SERVER_PORT: ${{ vars.SERVER_PORT || '8085' }}
       WORKER_COUNT: ${{ vars.WORKER_COUNT || '4' }}
       REQUEST_TIMEOUT_SECONDS: ${{ vars.REQUEST_TIMEOUT_SECONDS || '15' }}
@@ -35,94 +38,144 @@ jobs:
       RABBITMQ_PASSWORD: ${{ secrets.RABBITMQ_PASSWORD || 'change_me_strong_password' }}
 
     steps:
-      - name: Check Git & SSH client
+      - name: Validate required SSH secrets
         run: |
+          set -euo pipefail
+          for name in WINDOWS_HOST WINDOWS_USER WINDOWS_SSH_KEY; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required GitHub secret: $name"
+              exit 1
+            fi
+          done
+
+      - name: Configure SSH client
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$WINDOWS_SSH_KEY" > "$HOME/.ssh/windows_deploy"
+          chmod 600 "$HOME/.ssh/windows_deploy"
+          ssh-keyscan -p "$WINDOWS_SSH_PORT" "$WINDOWS_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
+          chmod 644 "$HOME/.ssh/known_hosts"
+
+      - name: Build PowerShell deploy command and run on Windows host via SSH
+        run: |
+          set -euo pipefail
+
+          ENCODED_CMD=$(python3 - <<'PY'
+          import base64
+          import os
+
+          def ps_str(value: str) -> str:
+              return "'" + value.replace("'", "''") + "'"
+
+          env_lines = [
+              f"SERVER_PORT={os.environ['SERVER_PORT']}",
+              f"WORKER_COUNT={os.environ['WORKER_COUNT']}",
+              f"REQUEST_TIMEOUT_SECONDS={os.environ['REQUEST_TIMEOUT_SECONDS']}",
+              f"DEFAULT_MERCHANT_ID={os.environ['DEFAULT_MERCHANT_ID']}",
+              f"DEFAULT_POS_MERCHANT_ID={os.environ['DEFAULT_POS_MERCHANT_ID']}",
+              f"SQLITE_DB_PATH={os.environ['SQLITE_DB_PATH']}",
+              f"RABBITMQ_HOST={os.environ['RABBITMQ_HOST']}",
+              f"RABBITMQ_PORT={os.environ['RABBITMQ_PORT']}",
+              f"RABBITMQ_MGMT_PORT={os.environ['RABBITMQ_MGMT_PORT']}",
+              f"RABBITMQ_VHOST={os.environ['RABBITMQ_VHOST']}",
+              f"RABBITMQ_USER={os.environ['RABBITMQ_USER']}",
+              f"RABBITMQ_PASSWORD={os.environ['RABBITMQ_PASSWORD']}",
+              f"RABBITMQ_QUEUE={os.environ['RABBITMQ_QUEUE']}",
+          ]
+          env_b64 = base64.b64encode("\n".join(env_lines).encode("utf-8")).decode("ascii")
+
+          app_dir = ps_str(os.environ["WINDOWS_APP_DIR"])
+          repo_url = ps_str(os.environ["REPO_URL"])
+          server_port = ps_str(os.environ["SERVER_PORT"])
+          branch = ps_str("main")
+
+          ps_script = f"""
+          $ErrorActionPreference = 'Stop'
+
+          $appDir = {app_dir}
+          $repoUrl = {repo_url}
+          $branch = {branch}
+          $serverPort = {server_port}
+
+          Write-Host "=== 1. Checking Git & Docker ==="
           git --version
-          $ssh = Get-Command ssh -ErrorAction SilentlyContinue
-          if ($ssh) {
-            # ssh -V writes to stderr; relax Stop preference so it does not fail the step.
-            $previous = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            & $ssh.Source -V 2>&1 | Write-Host
-            $ErrorActionPreference = $previous
-          } else {
-            Write-Host "ssh not found on PATH (Git for Windows SSH will be used by actions/checkout)"
-          }
-
-      - name: Pull latest code (SSH deploy key)
-        uses: actions/checkout@v4
-        with:
-          clean: true
-          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
-          persist-credentials: false
-
-      - name: Check Docker & Docker Compose
-        run: |
           docker --version
           docker compose version
-          docker info
+          docker info | Out-Null
 
-      - name: Generate .env from workflow environment
-        run: |
-          $envContent = @"
-          SERVER_PORT=$env:SERVER_PORT
-          WORKER_COUNT=$env:WORKER_COUNT
-          REQUEST_TIMEOUT_SECONDS=$env:REQUEST_TIMEOUT_SECONDS
-          DEFAULT_MERCHANT_ID=$env:DEFAULT_MERCHANT_ID
-          DEFAULT_POS_MERCHANT_ID=$env:DEFAULT_POS_MERCHANT_ID
-          SQLITE_DB_PATH=$env:SQLITE_DB_PATH
-          RABBITMQ_HOST=$env:RABBITMQ_HOST
-          RABBITMQ_PORT=$env:RABBITMQ_PORT
-          RABBITMQ_MGMT_PORT=$env:RABBITMQ_MGMT_PORT
-          RABBITMQ_VHOST=$env:RABBITMQ_VHOST
-          RABBITMQ_USER=$env:RABBITMQ_USER
-          RABBITMQ_PASSWORD=$env:RABBITMQ_PASSWORD
-          RABBITMQ_QUEUE=$env:RABBITMQ_QUEUE
-          "@
-          $envContent | Set-Content -Path ".env" -Encoding ascii
-          Write-Host "Generated .env from workflow environment"
+          Write-Host "=== 2. Pulling latest code into $appDir ==="
+          if (-not (Test-Path (Join-Path $appDir '.git'))) {{
+            $parent = Split-Path -Parent $appDir
+            if ($parent -and -not (Test-Path $parent)) {{
+              New-Item -ItemType Directory -Force -Path $parent | Out-Null
+            }}
+            git clone --branch $branch $repoUrl $appDir
+          }}
+          Set-Location $appDir
+          git fetch origin $branch
+          git checkout $branch
+          git reset --hard "origin/$branch"
 
-      - name: Ensure persistent data directory exists
-        run: |
-          New-Item -ItemType Directory -Force -Path ".\data" | Out-Null
+          Write-Host "=== 3. Writing .env ==="
+          $envText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{env_b64}'))
+          Set-Content -Path '.env' -Value $envText -Encoding ascii
 
-      - name: Run unit tests (Docker test stage)
-        run: |
+          Write-Host "=== 4. Ensuring data directory exists ==="
+          New-Item -ItemType Directory -Force -Path '.\\data' | Out-Null
+
+          Write-Host "=== 5. Running unit tests (Docker test stage) ==="
           docker build --target test .
+          if ($LASTEXITCODE -ne 0) {{ throw "Unit tests failed" }}
 
-      - name: Build Docker image
-        run: |
+          Write-Host "=== 6. Building Docker image ==="
           docker compose build --pull
+          if ($LASTEXITCODE -ne 0) {{ throw "Docker build failed" }}
 
-      - name: Deploy containers live on port ${{ env.SERVER_PORT }}
-        run: |
+          Write-Host "=== 7. Deploying live on port $serverPort ==="
           docker compose down --remove-orphans
           docker compose up -d --force-recreate
+          if ($LASTEXITCODE -ne 0) {{ throw "Docker compose up failed" }}
 
-      - name: Wait for health check on port ${{ env.SERVER_PORT }}
-        run: |
-          $url = "http://localhost:$env:SERVER_PORT/health"
-          $maxAttempts = 15
-          for ($i = 1; $i -le $maxAttempts; $i++) {
-            try {
+          Write-Host "=== 8. Waiting for health check on port $serverPort ==="
+          $url = "http://localhost:$serverPort/health"
+          $healthy = $false
+          for ($i = 1; $i -le 15; $i++) {{
+            try {{
               $resp = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 5
-              Write-Host "Health check passed on attempt ${i}: $($resp | ConvertTo-Json -Compress)"
-              exit 0
-            } catch {
-              Write-Host "Attempt $i/$maxAttempts failed: $($_.Exception.Message)"
+              Write-Host "Health check passed on attempt ${{i}}: $($resp | ConvertTo-Json -Compress)"
+              $healthy = $true
+              break
+            }} catch {{
+              Write-Host "Attempt $i/15 failed: $($_.Exception.Message)"
               Start-Sleep -Seconds 3
-            }
-          }
-          Write-Host "Container logs:"
-          docker compose logs --tail=100
-          exit 1
+            }}
+          }}
+          if (-not $healthy) {{
+            docker compose logs --tail=100
+            throw "Health check failed on $url"
+          }}
 
-      - name: Remove old replaced image
-        if: success()
-        run: |
+          Write-Host "=== 9. Cleaning old images & showing status ==="
           docker image prune -f
+          docker compose ps
+          """
 
-      - name: Show running containers
+          print(base64.b64encode(ps_script.encode("utf-16le")).decode("ascii"))
+          PY
+          )
+
+          ssh -i "$HOME/.ssh/windows_deploy" \
+            -p "$WINDOWS_SSH_PORT" \
+            -o StrictHostKeyChecking=accept-new \
+            -o BatchMode=yes \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=10 \
+            "${WINDOWS_USER}@${WINDOWS_HOST}" \
+            "powershell -NoProfile -NonInteractive -EncodedCommand ${ENCODED_CMD}"
+
+      - name: Clean up SSH key
         if: always()
         run: |
-          docker compose ps
+          rm -f "$HOME/.ssh/windows_deploy"
