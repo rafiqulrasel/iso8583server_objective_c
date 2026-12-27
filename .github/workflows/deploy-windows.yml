@@ -124,29 +124,42 @@ jobs:
           Remove-Item -Path $envFile -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $appDir 'data') | Out-Null
 
-          # Avoid Windows Credential Manager error over SSH ("A specified logon session does not exist")
-          # while keeping Docker CLI plugins (like `docker compose`) discoverable.
-          $dockerCfg = Join-Path $env:TEMP 'docker-ci-config'
-          New-Item -ItemType Directory -Force -Path $dockerCfg | Out-Null
-          $pluginDirs = @(
-              (Join-Path $env:USERPROFILE '.docker\cli-plugins'),
-              'C:\Program Files\Docker\Docker\resources\cli-plugins'
-          ) | Where-Object { Test-Path $_ }
-          $cfgObj = @{}
-          if ($pluginDirs.Count -gt 0) {
-              $cfgObj['cliPluginsExtraDirs'] = @($pluginDirs)
+          # Temporarily strip credsStore/credHelpers from ~/.docker/config.json during SSH deploy
+          # to avoid Windows Credential Manager error ("A specified logon session does not exist"),
+          # then always restore the original file afterward.
+          $dockerDir = Join-Path $env:USERPROFILE '.docker'
+          $configPath = Join-Path $dockerDir 'config.json'
+          $backupPath = Join-Path $env:TEMP 'docker-config.json.bak'
+          $hadConfig = Test-Path $configPath
+          $env:COMPOSE_BAKE = 'false'
+          $env:DOCKER_BUILDKIT = '0'
+
+          if ($hadConfig) {
+              Copy-Item -Path $configPath -Destination $backupPath -Force
+              $cfgObj = Get-Content $configPath -Raw | ConvertFrom-Json
+              if ($cfgObj.PSObject.Properties['credsStore']) {
+                  $cfgObj.PSObject.Properties.Remove('credsStore')
+              }
+              if ($cfgObj.PSObject.Properties['credHelpers']) {
+                  $cfgObj.PSObject.Properties.Remove('credHelpers')
+              }
+              $cfgObj | ConvertTo-Json -Depth 10 | Set-Content -Path $configPath -Encoding ascii
           }
-          $cfgObj | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $dockerCfg 'config.json') -Encoding ascii
-          $env:DOCKER_CONFIG = $dockerCfg
 
-          docker compose build
-          if ($LASTEXITCODE -ne 0) { throw "Docker compose build failed" }
+          try {
+              docker compose build
+              if ($LASTEXITCODE -ne 0) { throw "Docker compose build failed" }
 
-          docker compose down --remove-orphans
-          docker compose up -d --force-recreate
-          if ($LASTEXITCODE -ne 0) { throw "Docker compose up failed" }
+              docker compose down --remove-orphans
+              docker compose up -d --force-recreate
+              if ($LASTEXITCODE -ne 0) { throw "Docker compose up failed" }
 
-          docker compose ps
+              docker compose ps
+          } finally {
+              if ($hadConfig -and (Test-Path $backupPath)) {
+                  Move-Item -Path $backupPath -Destination $configPath -Force
+              }
+          }
           PS1
 
       - name: Upload and run deployment on Windows host
