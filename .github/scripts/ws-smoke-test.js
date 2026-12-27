@@ -10,12 +10,12 @@
  *   4. New key -> 0210 response.
  *   5. Invalid ISO 8583 message -> "ERROR: ...".
  *
- * Set WS_URL to override the endpoint (default ws://localhost:8080/ws/transaction).
+ * Set WS_URL to override the endpoint (default ws://localhost:8085/ws/transaction).
  */
 
 const WebSocket = require('ws');
 
-const WS_URL = process.env.WS_URL || 'ws://localhost:8080/ws/transaction';
+const WS_URL = process.env.WS_URL || 'ws://localhost:8085/ws/transaction';
 
 const VALID_CODE =
   '0200' +

@@ -4,7 +4,7 @@ An Objective-C server that accepts ISO 8583 financial messages over a single **W
 
 ## Architecture
 
-- **WebSocket Server**: Embedded Mongoose server on port `8080` exposing `ws://<host>:8080/ws/transaction` ([src/Server/HTTPServer.m](src/Server/HTTPServer.m)). Only `GET /health` and `GET /` remain as plain HTTP for probes.
+- **WebSocket Server**: Embedded Mongoose server on port `8085` exposing `ws://<host>:8085/ws/transaction` ([src/Server/HTTPServer.m](src/Server/HTTPServer.m)). Only `GET /health` and `GET /` remain as plain HTTP for probes.
 - **ISO 8583 Parser / Encoder**: C implementation with a full DE1–DE128 specification table (fixed, LL and LLL lengths; numeric, alpha and binary formats; primary and secondary bitmaps) ([src/ISO8583/iso8583_parser.c](src/ISO8583/iso8583_parser.c), [src/ISO8583/iso8583_parser.h](src/ISO8583/iso8583_parser.h))
 - **Objective-C Codec**: `ISO8583Decoder` / `ISO8583Encoder` wrappers exposing field dictionaries keyed by decimal DE number ([src/ISO8583/ISO8583Decoder.m](src/ISO8583/ISO8583Decoder.m), [src/ISO8583/ISO8583Encoder.m](src/ISO8583/ISO8583Encoder.m))
 - **Idempotency Store**: SQLite (`data/idempotency.sqlite3`) via [src/Idempotency/IdempotencyManager.m](src/Idempotency/IdempotencyManager.m)
@@ -91,13 +91,13 @@ RABBITMQ_PASSWORD='CHANGE_ME_STRONG_PASSWORD' \
 ./iso8583-server
 ```
 
-The server listens on `http://0.0.0.0:8080` and serves the WebSocket endpoint at `ws://localhost:8080/ws/transaction`. Press `Ctrl+C` (`SIGINT`/`SIGTERM`) for graceful shutdown.
+The server listens on `http://0.0.0.0:8085` and serves the WebSocket endpoint at `ws://localhost:8085/ws/transaction`. Press `Ctrl+C` (`SIGINT`/`SIGTERM`) for graceful shutdown.
 
 ### Environment Variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `SERVER_PORT` | `8080` | Port for the WebSocket endpoint and `/health` |
+| `SERVER_PORT` | `8085` | Port for the WebSocket endpoint and `/health` |
 | `RABBITMQ_HOST` | `127.0.0.1` | RabbitMQ broker hostname |
 | `RABBITMQ_PORT` | `5672` | RabbitMQ AMQP port |
 | `RABBITMQ_VHOST` | `iso8583_vhost` | RabbitMQ virtual host |
@@ -115,7 +115,7 @@ The server listens on `http://0.0.0.0:8080` and serves the WebSocket endpoint at
 Connect to:
 
 ```
-ws://localhost:8080/ws/transaction
+ws://localhost:8085/ws/transaction
 ```
 
 (`/ws` is accepted as an alias.)
@@ -182,8 +182,8 @@ Response fields from the request are echoed into the response, then response-spe
 ### Health Check and Service Info
 
 ```bash
-curl -s http://localhost:8080/health
-curl -s http://localhost:8080/
+curl -s http://localhost:8085/health
+curl -s http://localhost:8085/
 ```
 
 ### Example WebSocket Client (Node.js)
@@ -192,7 +192,7 @@ Node 22+ ships a built-in `WebSocket`:
 
 ```bash
 node -e '
-const ws = new WebSocket("ws://localhost:8080/ws/transaction");
+const ws = new WebSocket("ws://localhost:8085/ws/transaction");
 ws.onopen = () => ws.send(JSON.stringify({
   code: "0200F0200000008080000000000004000000164111111111111111010000000000050000000002ATM0000105012100200300400"
 }));
@@ -215,7 +215,7 @@ sqlite3 data/idempotency.sqlite3 \
 
 ## Docker Setup (Windows / macOS / Linux)
 
-The repository includes a multi-stage [Dockerfile](Dockerfile) (Ubuntu 24.04 + GNUstep + `clang` + `rabbitmq-c` + `sqlite3`) and [docker-compose.yml](docker-compose.yml) that runs both **RabbitMQ** and **`iso8583-server`** on port `8080`.
+The repository includes a multi-stage [Dockerfile](Dockerfile) (Ubuntu 24.04 + GNUstep + `clang` + `rabbitmq-c` + `sqlite3`) and [docker-compose.yml](docker-compose.yml) that runs both **RabbitMQ** and **`iso8583-server`** on port `8085`.
 
 1. Copy the environment template and set a strong password:
    ```bash
@@ -223,7 +223,7 @@ The repository includes a multi-stage [Dockerfile](Dockerfile) (Ubuntu 24.04 + G
    ```
    *(On Windows PowerShell: `Copy-Item .env.example .env`)*
 
-2. Build the image and start the stack on port `8080`:
+2. Build the image and start the stack on port `8085`:
    ```bash
    docker compose up -d --build
    ```
@@ -231,10 +231,10 @@ The repository includes a multi-stage [Dockerfile](Dockerfile) (Ubuntu 24.04 + G
 3. Verify the live service:
    ```bash
    docker compose ps
-   curl -s http://localhost:8080/health
+   curl -s http://localhost:8085/health
    ```
-   - WebSocket endpoint: `ws://localhost:8080/ws/transaction`
-   - API Server: `http://localhost:8080`
+   - WebSocket endpoint: `ws://localhost:8085/ws/transaction`
+   - API Server: `http://localhost:8085`
    - RabbitMQ Management UI: `http://localhost:15672`
 
 4. Stop or view logs:
@@ -250,14 +250,14 @@ Two workflows run on GitHub Actions:
 | Workflow | Trigger | Runner | What it does |
 | --- | --- | --- | --- |
 | [ci.yml](.github/workflows/ci.yml) | Push to `main`, pull requests, manual | `ubuntu-latest` (GitHub-hosted) | Runs unit tests (Docker `test` stage) and a WebSocket integration smoke test against a live RabbitMQ + server stack. |
-| [deploy-windows.yml](.github/workflows/deploy-windows.yml) | Push to `main`, manual | `[self-hosted, Windows]` (your Windows machine) | Pulls the latest code via SSH deploy key, runs the unit tests, builds the Docker image, deploys RabbitMQ and `iso8583-server` live on port `8080`. |
+| [deploy-windows.yml](.github/workflows/deploy-windows.yml) | Push to `main`, manual | `[self-hosted, Windows]` (your Windows machine) | Pulls the latest code via SSH deploy key, runs the unit tests, builds the Docker image, deploys RabbitMQ and `iso8583-server` live on port `8085`. |
 
 ### CI Pipeline (`ci.yml`)
 
 On every push to `main` and every pull request:
 
 1. **Unit Tests** — `docker build --target test .` compiles and runs `test_iso8583`, `test_iso8583_decoder`, `test_iso8583_encoder` and `test_iso8583_roundtrip` inside the GNUstep builder image (see the `test` stage in [Dockerfile](Dockerfile)).
-2. **WebSocket Smoke Test** — starts `rabbitmq:3.13-management` and the runtime image, waits for `GET /health`, then runs [.github/scripts/ws-smoke-test.js](.github/scripts/ws-smoke-test.js) which sends real WebSocket messages to `ws://localhost:8080/ws/transaction` and checks:
+2. **WebSocket Smoke Test** — starts `rabbitmq:3.13-management` and the runtime image, waits for `GET /health`, then runs [.github/scripts/ws-smoke-test.js](.github/scripts/ws-smoke-test.js) which sends real WebSocket messages to `ws://localhost:8085/ws/transaction` and checks:
    - a valid `0200` message returns a `0210` response
    - the same `idempotencyKey` + same code returns `ERROR: Duplicate idempotency key`
    - the same `idempotencyKey` + different code returns `ERROR: Idempotency key conflict`
@@ -274,8 +274,8 @@ The deploy workflow automatically runs on every push to `main` (or manual trigge
 2. Generates a `.env` file from the workflow environment/secrets so the compose stack and the job always use the same values.
 3. Runs the unit tests (`docker build --target test .`). If tests fail, the deploy stops and the currently running containers are left untouched.
 4. Builds the Docker image (`docker compose build --pull`). The image compiles GNUstep (`libobjc2`, `libdispatch`, `gnustep-make`, `gnustep-base`) from source on first build, so it takes several minutes; later builds reuse the cached layers unless the `Dockerfile` changes.
-5. Deploys RabbitMQ and `iso8583-server` live on port `8080` (`docker compose up -d --force-recreate`).
-6. Verifies `http://localhost:${{ env.SERVER_PORT || '8080' }}/health`.
+5. Deploys RabbitMQ and `iso8583-server` live on port `8085` (`docker compose up -d --force-recreate`).
+6. Verifies `http://localhost:${{ env.SERVER_PORT || '8085' }}/health`.
 
 ### Windows Runner Setup Steps
 
@@ -305,7 +305,7 @@ The deploy workflow automatically runs on every push to `main` (or manual trigge
 4. **Configure repository secret and optional variables**
    - **Settings → Secrets and variables → Actions → Secrets**: add `RABBITMQ_PASSWORD` (strong password used for both RabbitMQ and the server) and `DEPLOY_SSH_KEY` (private key from step 2).
    - **Settings → Secrets and variables → Actions → Variables** (optional overrides; defaults shown):
-     - `SERVER_PORT` (`8080`), `WORKER_COUNT` (`4`), `REQUEST_TIMEOUT_SECONDS` (`15`)
+     - `SERVER_PORT` (`8085`), `WORKER_COUNT` (`4`), `REQUEST_TIMEOUT_SECONDS` (`15`)
      - `DEFAULT_MERCHANT_ID` (`DEMO-MERCHANT`), `DEFAULT_POS_MERCHANT_ID` (`POS-MERCHANT`)
      - `SQLITE_DB_PATH` (`/app/data/idempotency.sqlite3`)
      - `RABBITMQ_HOST` (`rabbitmq`), `RABBITMQ_PORT` (`5672`), `RABBITMQ_MGMT_PORT` (`15672`)
@@ -313,11 +313,11 @@ The deploy workflow automatically runs on every push to `main` (or manual trigge
    - Do not commit a `.env` file: the workflow writes `.env` in the runner workspace on every run from these values. If someone changes the password after RabbitMQ has already created its `rabbitmq_data` volume, run `docker compose down -v` once (or delete the `rabbitmq_data` volume) so RabbitMQ re-creates the user with the new password.
 
 5. **Trigger and verify**
-   - Push to `main` (or open **Actions → Build and Deploy on Windows (Port 8080) → Run workflow**).
+   - Push to `main` (or open **Actions → Build and Deploy on Windows (Port 8085) → Run workflow**).
    - On the Windows machine, verify:
      ```powershell
      docker compose ps
-     curl.exe http://localhost:8080/health
+     curl.exe http://localhost:8085/health
      docker compose logs --tail=100 iso8583-server
      ```
-   - The WebSocket endpoint is `ws://localhost:8080/ws/transaction` and the RabbitMQ management UI is at `http://localhost:15672`.
+   - The WebSocket endpoint is `ws://localhost:8085/ws/transaction` and the RabbitMQ management UI is at `http://localhost:15672`.

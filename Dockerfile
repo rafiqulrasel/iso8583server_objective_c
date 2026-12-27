@@ -182,9 +182,9 @@ ENV RABBITMQ_HOST=rabbitmq \
     RABBITMQ_VHOST=iso8583_vhost \
     RABBITMQ_USER=iso8583_app
 
-EXPOSE 8080
+EXPOSE 8085
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=5 \
-  CMD curl -fsS http://localhost:8080/health || exit 1
+  CMD curl -fsS "http://localhost:${SERVER_PORT:-8085}/health" || exit 1
 
 CMD ["/app/iso8583-server"]

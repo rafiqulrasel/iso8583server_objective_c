@@ -112,8 +112,8 @@ jobs:
           done
 
           docker run -d --name iso8583-ci --network iso8583-ci \
-            -p 8080:8080 \
-            -e SERVER_PORT=8080 \
+            -p 8085:8085 \
+            -e SERVER_PORT=8085 \
             -e WORKER_COUNT=4 \
             -e REQUEST_TIMEOUT_SECONDS=15 \
             -e DEFAULT_MERCHANT_ID=DEMO-MERCHANT \
@@ -131,7 +131,7 @@ jobs:
         run: |
           set -euo pipefail
           for i in $(seq 1 30); do
-            if curl -fsS http://localhost:8080/health; then
+            if curl -fsS http://localhost:8085/health; then
               echo ""
               echo "Server is healthy on attempt $i"
               exit 0
