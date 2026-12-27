@@ -162,7 +162,9 @@ $pluginDirs = @(
     'C:\ProgramData\DockerDesktop\cli-plugins'
 ) | Select-Object -Unique | Where-Object { Test-Path $_ }
 
-$deployConfig = @{}
+$deployConfig = @{
+    credsStore = ''
+}
 if ($pluginDirs.Count -gt 0) {
     $deployConfig['cliPluginsExtraDirs'] = @($pluginDirs)
 }
@@ -210,14 +212,19 @@ try {
     # --------------------------------------------------------------
     # 6. Build application image locally (no pull of app image)
     # --------------------------------------------------------------
+    # Pre-pull public base image anonymously using the isolated DOCKER_CONFIG
+    # so BuildKit finds it locally without calling Windows Credential Manager.
     Write-Host "`n=== [6/8] Building iso8583-server:latest locally ==="
-    Invoke-Checked "docker compose build --progress=plain" { docker compose build --progress=plain }
+    Invoke-Checked "docker pull ubuntu:24.04" { docker pull ubuntu:24.04 }
+    Invoke-Checked "docker build --progress=plain -t iso8583-server:latest ." {
+        docker build --progress=plain -t iso8583-server:latest .
+    }
 
     # --------------------------------------------------------------
     # 7. Deploy with existing volumes preserved
     # --------------------------------------------------------------
     Write-Host "`n=== [7/8] Deploying containers (preserving volumes) ==="
-    Invoke-Checked "docker compose up -d" { docker compose up -d }
+    Invoke-Checked "docker compose up -d --no-build" { docker compose up -d --no-build }
 
     # --------------------------------------------------------------
     # 8. Verify container status and /health endpoint
