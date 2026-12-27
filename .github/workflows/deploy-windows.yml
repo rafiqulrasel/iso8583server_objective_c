@@ -125,9 +125,18 @@ jobs:
           New-Item -ItemType Directory -Force -Path (Join-Path $appDir 'data') | Out-Null
 
           # Avoid Windows Credential Manager error over SSH ("A specified logon session does not exist")
+          # while keeping Docker CLI plugins (like `docker compose`) discoverable.
           $dockerCfg = Join-Path $env:TEMP 'docker-ci-config'
           New-Item -ItemType Directory -Force -Path $dockerCfg | Out-Null
-          Set-Content -Path (Join-Path $dockerCfg 'config.json') -Value '{}' -Encoding ascii
+          $pluginDirs = @(
+              (Join-Path $env:USERPROFILE '.docker\cli-plugins'),
+              'C:\Program Files\Docker\Docker\resources\cli-plugins'
+          ) | Where-Object { Test-Path $_ }
+          $cfgObj = @{}
+          if ($pluginDirs.Count -gt 0) {
+              $cfgObj['cliPluginsExtraDirs'] = @($pluginDirs)
+          }
+          $cfgObj | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $dockerCfg 'config.json') -Encoding ascii
           $env:DOCKER_CONFIG = $dockerCfg
 
           docker compose build
