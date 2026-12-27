@@ -162,8 +162,27 @@ $pluginDirs = @(
     'C:\ProgramData\DockerDesktop\cli-plugins'
 ) | Select-Object -Unique | Where-Object { Test-Path $_ }
 
+# Create a minimal anonymous Docker credential helper (official Docker credential
+# protocol) inside the isolated temp dir so non-interactive SSH sessions never
+# invoke Windows Credential Manager (docker-credential-desktop.exe / wincred),
+# while keeping TLS enabled and public pulls anonymous.
+$anonHelperPath = Join-Path $deployDockerDir 'docker-credential-anon.cmd'
+$anonHelperContent = @'
+@echo off
+if /I "%~1"=="list" (
+  echo {}
+  exit /b 0
+)
+if /I "%~1"=="get" (
+  echo credentials not found in native keychain
+  exit /b 1
+)
+exit /b 0
+'@
+Set-Content -Path $anonHelperPath -Value $anonHelperContent -Encoding ascii
+
 $deployConfig = @{
-    credsStore = ''
+    credsStore = 'anon'
 }
 if ($pluginDirs.Count -gt 0) {
     $deployConfig['cliPluginsExtraDirs'] = @($pluginDirs)
@@ -197,8 +216,10 @@ $deployConfig | ConvertTo-Json -Depth 10 | Set-Content -Path (Join-Path $deployD
 
 $prevDockerConfig = $env:DOCKER_CONFIG
 $prevComposeBake = $env:COMPOSE_BAKE
+$prevPath = $env:PATH
 $env:DOCKER_CONFIG = $deployDockerDir
 $env:COMPOSE_BAKE = 'false'
+$env:PATH = "$deployDockerDir;$env:PATH"
 
 try {
     # --------------------------------------------------------------
@@ -257,6 +278,7 @@ try {
 } finally {
     $env:DOCKER_CONFIG = $prevDockerConfig
     $env:COMPOSE_BAKE = $prevComposeBake
+    $env:PATH = $prevPath
     if (Test-Path $deployDockerDir) {
         Remove-Item -Path $deployDockerDir -Recurse -Force -ErrorAction SilentlyContinue
     }
