@@ -1,4 +1,4 @@
-name: CI/CD (Deploy to Windows via SSH on Port 8085)
+name: Deploy on Windows Host via SSH
 
 on:
   push:
@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-cd-${{ github.ref }}
-  cancel-in-progress: true
+  group: deploy-windows-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: SSH Deploy to Windows Host (Port 8085)
+  trigger-windows-deploy:
+    name: Trigger Windows Local Build & Deploy
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
@@ -22,21 +22,6 @@ jobs:
       WINDOWS_SSH_PORT: ${{ secrets.WINDOWS_SSH_PORT || '22' }}
       WINDOWS_SSH_KEY: ${{ secrets.WINDOWS_SSH_KEY }}
       WINDOWS_APP_DIR: ${{ vars.WINDOWS_APP_DIR || 'C:\apps\objective-c-iso8583-server' }}
-      REPO_URL: ${{ vars.REPO_URL || format('https://github.com/{0}.git', github.repository) }}
-      DEPLOY_BRANCH: main
-      SERVER_PORT: ${{ vars.SERVER_PORT || '8085' }}
-      WORKER_COUNT: ${{ vars.WORKER_COUNT || '4' }}
-      REQUEST_TIMEOUT_SECONDS: ${{ vars.REQUEST_TIMEOUT_SECONDS || '15' }}
-      DEFAULT_MERCHANT_ID: ${{ vars.DEFAULT_MERCHANT_ID || 'DEMO-MERCHANT' }}
-      DEFAULT_POS_MERCHANT_ID: ${{ vars.DEFAULT_POS_MERCHANT_ID || 'POS-MERCHANT' }}
-      SQLITE_DB_PATH: ${{ vars.SQLITE_DB_PATH || '/app/data/idempotency.sqlite3' }}
-      RABBITMQ_HOST: ${{ vars.RABBITMQ_HOST || 'rabbitmq' }}
-      RABBITMQ_PORT: ${{ vars.RABBITMQ_PORT || '5672' }}
-      RABBITMQ_MGMT_PORT: ${{ vars.RABBITMQ_MGMT_PORT || '15672' }}
-      RABBITMQ_VHOST: ${{ vars.RABBITMQ_VHOST || 'iso8583_vhost' }}
-      RABBITMQ_USER: ${{ vars.RABBITMQ_USER || 'iso8583_app' }}
-      RABBITMQ_QUEUE: ${{ vars.RABBITMQ_QUEUE || 'iso8583.transactions' }}
-      RABBITMQ_PASSWORD: ${{ secrets.RABBITMQ_PASSWORD || 'change_me_strong_password' }}
 
     steps:
       - name: Validate required SSH secrets
@@ -49,7 +34,7 @@ jobs:
             fi
           done
 
-      - name: Set up SSH key from secret
+      - name: Set up SSH key
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.ssh"
@@ -59,231 +44,10 @@ jobs:
           ssh-keyscan -p "$WINDOWS_SSH_PORT" "$WINDOWS_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
           chmod 644 "$HOME/.ssh/known_hosts"
 
-      - name: Generate deployment script and .env
+      - name: Trigger deploy-windows.ps1 on Windows host
         run: |
           set -euo pipefail
-
-          cat > "$RUNNER_TEMP/iso8583.env" <<EOF
-          WINDOWS_APP_DIR=${WINDOWS_APP_DIR}
-          REPO_URL=${REPO_URL}
-          DEPLOY_BRANCH=${DEPLOY_BRANCH}
-          SERVER_PORT=${SERVER_PORT}
-          WORKER_COUNT=${WORKER_COUNT}
-          REQUEST_TIMEOUT_SECONDS=${REQUEST_TIMEOUT_SECONDS}
-          DEFAULT_MERCHANT_ID=${DEFAULT_MERCHANT_ID}
-          DEFAULT_POS_MERCHANT_ID=${DEFAULT_POS_MERCHANT_ID}
-          SQLITE_DB_PATH=${SQLITE_DB_PATH}
-          RABBITMQ_HOST=${RABBITMQ_HOST}
-          RABBITMQ_PORT=${RABBITMQ_PORT}
-          RABBITMQ_MGMT_PORT=${RABBITMQ_MGMT_PORT}
-          RABBITMQ_VHOST=${RABBITMQ_VHOST}
-          RABBITMQ_USER=${RABBITMQ_USER}
-          RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
-          RABBITMQ_QUEUE=${RABBITMQ_QUEUE}
-          EOF
-
-          cat > "$RUNNER_TEMP/deploy-windows.ps1" <<'PS1'
-          $ErrorActionPreference = 'Stop'
-
-          $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-          $envFile = Join-Path $scriptDir 'iso8583.env'
-          if (-not (Test-Path $envFile)) {
-              throw "Missing deployment env file: $envFile"
-          }
-
-          $config = @{}
-          foreach ($line in Get-Content $envFile) {
-              if ($line -match '^\s*([^#=]+?)=(.*)$') {
-                  $config[$matches[1].Trim()] = $matches[2].Trim()
-              }
-          }
-
-          $appDir     = if ($config['WINDOWS_APP_DIR']) { $config['WINDOWS_APP_DIR'] } else { 'C:\apps\objective-c-iso8583-server' }
-          $repoUrl    = $config['REPO_URL']
-          $branch     = if ($config['DEPLOY_BRANCH']) { $config['DEPLOY_BRANCH'] } else { 'main' }
-          $serverPort = if ($config['SERVER_PORT']) { $config['SERVER_PORT'] } else { '8085' }
-
-          # --- 1. Pull latest code (idempotent) ---
-          Write-Host "=== [1/7] Pulling code ($branch) into $appDir ==="
-          if (-not (Test-Path (Join-Path $appDir '.git'))) {
-              $parent = Split-Path -Parent $appDir
-              if ($parent -and -not (Test-Path $parent)) {
-                  New-Item -ItemType Directory -Force -Path $parent | Out-Null
-              }
-              git clone --branch $branch $repoUrl $appDir
-              if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit code $LASTEXITCODE" }
-          }
-
-          Set-Location $appDir
-          git fetch origin $branch
-          if ($LASTEXITCODE -ne 0) { throw "git fetch failed with exit code $LASTEXITCODE" }
-          git checkout $branch
-          if ($LASTEXITCODE -ne 0) { throw "git checkout failed with exit code $LASTEXITCODE" }
-          git reset --hard "origin/$branch"
-          if ($LASTEXITCODE -ne 0) { throw "git reset failed with exit code $LASTEXITCODE" }
-
-          Copy-Item -Path $envFile -Destination (Join-Path $appDir '.env') -Force
-          Remove-Item -Path $envFile -Force
-          New-Item -ItemType Directory -Force -Path (Join-Path $appDir 'data') | Out-Null
-
-          # --- 2. Configure isolated DOCKER_CONFIG for non-interactive SSH ---
-          # Windows OpenSSH sessions do not have an interactive logon session for
-          # Windows Credential Manager (docker-credential-desktop.exe / wincred),
-          # which causes "A specified logon session does not exist." errors.
-          # We use a dedicated temporary DOCKER_CONFIG so the user's real
-          # ~/.docker/config.json is never modified.
-          Write-Host "=== [2/7] Preparing isolated Docker config ==="
-          $origDockerDir = if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { Join-Path $env:USERPROFILE '.docker' }
-          $origConfigPath = Join-Path $origDockerDir 'config.json'
-          $origConfig = $null
-          if (Test-Path $origConfigPath) {
-              Write-Host "Detected existing Docker config: $origConfigPath"
-              try {
-                  $origConfig = Get-Content $origConfigPath -Raw | ConvertFrom-Json
-                  if ($origConfig.PSObject.Properties['credsStore']) {
-                      Write-Host "Existing credsStore: $($origConfig.credsStore) (excluded in SSH deploy config)"
-                  }
-                  if ($origConfig.PSObject.Properties['credHelpers']) {
-                      $helperKeys = @($origConfig.credHelpers.PSObject.Properties | ForEach-Object { $_.Name })
-                      Write-Host "Existing credHelpers registries: $($helperKeys -join ', ')"
-                  }
-              } catch {
-                  Write-Warning "Could not parse existing Docker config ($origConfigPath); proceeding with clean deploy config."
-              }
-          } else {
-              Write-Host "No existing Docker config found at $origConfigPath"
-          }
-
-          $deployDockerDir = Join-Path $env:TEMP ("iso8583-docker-config-" + [guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Force -Path $deployDockerDir | Out-Null
-
-          # Preserve CLI plugin discovery (compose, buildx) inside the isolated config.
-          $pluginDirs = @(
-              (Join-Path $origDockerDir 'cli-plugins'),
-              (Join-Path $env:USERPROFILE '.docker\cli-plugins'),
-              'C:\Program Files\Docker\Docker\resources\cli-plugins',
-              'C:\ProgramData\DockerDesktop\cli-plugins'
-          ) | Select-Object -Unique | Where-Object { Test-Path $_ }
-
-          $deployConfig = @{}
-          if ($pluginDirs.Count -gt 0) {
-              $deployConfig['cliPluginsExtraDirs'] = @($pluginDirs)
-          }
-
-          # Preserve non-default daemon context if configured (e.g. desktop-linux).
-          if ($origConfig -and $origConfig.PSObject.Properties['currentContext'] -and $origConfig.currentContext) {
-              $deployConfig['currentContext'] = $origConfig.currentContext
-              Write-Host "Using Docker context: $($origConfig.currentContext)"
-          }
-
-          # Preserve only credential helpers that do NOT require an interactive Windows logon session.
-          $interactiveHelpers = @('desktop', 'wincred')
-          if ($origConfig -and $origConfig.PSObject.Properties['credHelpers']) {
-              $safeHelpers = @{}
-              foreach ($prop in $origConfig.credHelpers.PSObject.Properties) {
-                  if ($interactiveHelpers -notcontains ([string]$prop.Value).ToLowerInvariant()) {
-                      $safeHelpers[$prop.Name] = $prop.Value
-                  }
-              }
-              if ($safeHelpers.Count -gt 0) {
-                  $deployConfig['credHelpers'] = $safeHelpers
-              }
-          }
-
-          # Explicitly copy contexts directory if present so currentContext resolves.
-          $origContextsDir = Join-Path $origDockerDir 'contexts'
-          if (Test-Path $origContextsDir) {
-              Copy-Item -Path $origContextsDir -Destination (Join-Path $deployDockerDir 'contexts') -Recurse -Force
-          }
-
-          $deployConfigPath = Join-Path $deployDockerDir 'config.json'
-          $deployConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $deployConfigPath -Encoding ascii
-
-          $previousDockerConfig = $env:DOCKER_CONFIG
-          $previousComposeBake = $env:COMPOSE_BAKE
-          $previousBuildkitProgress = $env:BUILDKIT_PROGRESS
-          $env:DOCKER_CONFIG = $deployDockerDir
-          $env:COMPOSE_BAKE = 'false'
-          $env:BUILDKIT_PROGRESS = 'plain'
-
-          try {
-              # Optional private registry login via environment variables (never printed).
-              if ($env:DOCKER_REGISTRY -and $env:DOCKER_USERNAME -and $env:DOCKER_PASSWORD) {
-                  Write-Host "Logging into configured registry: $env:DOCKER_REGISTRY"
-                  $env:DOCKER_PASSWORD | docker login $env:DOCKER_REGISTRY --username $env:DOCKER_USERNAME --password-stdin
-                  if ($LASTEXITCODE -ne 0) { throw "docker login failed with exit code $LASTEXITCODE" }
-              }
-
-              # --- 3. Verify Docker daemon availability ---
-              Write-Host "=== [3/7] Checking Docker daemon ==="
-              docker version
-              if ($LASTEXITCODE -ne 0) { throw "docker version failed (is Docker Desktop running?)" }
-
-              docker info | Out-Null
-              if ($LASTEXITCODE -ne 0) { throw "docker info failed (Docker daemon unavailable)" }
-
-              # --- 4. Validate Docker Compose configuration ---
-              Write-Host "=== [4/7] Validating docker-compose.yml ==="
-              docker compose config | Out-Null
-              if ($LASTEXITCODE -ne 0) { throw "docker compose config validation failed" }
-
-              # --- 5. Build image ---
-              Write-Host "=== [5/7] Building Docker image (iso8583-server:latest) ==="
-              docker compose build
-              if ($LASTEXITCODE -ne 0) { throw "Docker compose build failed with exit code $LASTEXITCODE" }
-
-              # --- 6. Deploy containers (preserves existing volumes) ---
-              Write-Host "=== [6/7] Deploying containers on port $serverPort ==="
-              docker compose up -d --remove-orphans
-              if ($LASTEXITCODE -ne 0) { throw "Docker compose up failed with exit code $LASTEXITCODE" }
-
-              # --- 7. Verify container status & application health ---
-              Write-Host "=== [7/7] Verifying status and health check ==="
-              docker compose ps
-
-              $healthUrl = "http://localhost:$serverPort/health"
-              $healthy = $false
-              for ($i = 1; $i -le 20; $i++) {
-                  try {
-                      $resp = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 5
-                      Write-Host "Health check PASSED on attempt ${i}: $($resp | ConvertTo-Json -Compress)"
-                      $healthy = $true
-                      break
-                  } catch {
-                      Write-Host "Attempt $i/20 not ready yet: $($_.Exception.Message)"
-                      Start-Sleep -Seconds 3
-                  }
-              }
-
-              if (-not $healthy) {
-                  Write-Host "=== Recent container logs ==="
-                  docker compose ps
-                  docker compose logs --tail=100
-                  throw "Health check failed on $healthUrl"
-              }
-
-              Write-Host "Deployment completed successfully on port $serverPort"
-          } finally {
-              $env:DOCKER_CONFIG = $previousDockerConfig
-              $env:COMPOSE_BAKE = $previousComposeBake
-              $env:BUILDKIT_PROGRESS = $previousBuildkitProgress
-              if (Test-Path $deployDockerDir) {
-                  Remove-Item -Path $deployDockerDir -Recurse -Force -ErrorAction SilentlyContinue
-              }
-          }
-          PS1
-
-      - name: Upload and run deployment on Windows host
-        run: |
-          set -euo pipefail
-          scp -i "$HOME/.ssh/windows_deploy" \
-            -P "$WINDOWS_SSH_PORT" \
-            -o StrictHostKeyChecking=accept-new \
-            -o BatchMode=yes \
-            "$RUNNER_TEMP/deploy-windows.ps1" \
-            "$RUNNER_TEMP/iso8583.env" \
-            "${WINDOWS_USER}@${WINDOWS_HOST}:"
-
+          REMOTE_SCRIPT="${WINDOWS_APP_DIR}\\deploy-windows.ps1"
           ssh -i "$HOME/.ssh/windows_deploy" \
             -p "$WINDOWS_SSH_PORT" \
             -o StrictHostKeyChecking=accept-new \
@@ -291,9 +55,9 @@ jobs:
             -o ServerAliveInterval=30 \
             -o ServerAliveCountMax=10 \
             "${WINDOWS_USER}@${WINDOWS_HOST}" \
-            "powershell -NoProfile -ExecutionPolicy Bypass -File deploy-windows.ps1"
+            "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"${REMOTE_SCRIPT}\""
 
-      - name: Clean up temporary files and SSH key
+      - name: Clean up SSH key
         if: always()
         run: |
-          rm -f "$HOME/.ssh/windows_deploy" "$RUNNER_TEMP/iso8583.env" "$RUNNER_TEMP/deploy-windows.ps1"
+          rm -f "$HOME/.ssh/windows_deploy"
